@@ -1,0 +1,7 @@
+# 本项目只使用 Python 标准库与 Python 自带的 sqlite3 模块，无需安装第三方依赖。
+# 要求 Python >= 3.10（开发验证环境：Python 3.11.2 + SQLite 3.40.1）。
+#
+# 运行：
+#   ./run.sh
+#   python3 demo.py
+#   python3 -m unittest discover -s tests -v

@@ -1,0 +1,279 @@
+# 共耕园灌溉维修协同后端（Python + SQLite，本地可运行）
+
+灌溉维修临时穿过由不同小组照管的地块时，园方需要：工人到场即可开工，并清楚
+还有哪些小组尚未同意；地块刚调整过也要保留仍然有效的同意。本项目用一个
+**仅依赖 Python 标准库（`http.server` + `sqlite3`）** 的 HTTP 后端实现这套
+规则，所有几何计算都是整数毫米的精确运算，不按毫米面积铺开。
+
+## 1. 快速开始
+
+环境：Python 3.10+（开发与测试在 Python 3.11 / SQLite 3.40 上完成），无需
+`pip install` 任何依赖。
+
+```bash
+cd garden_irrigation
+
+# 方式 A：一键启动（默认 127.0.0.1:8000，数据库 ./data/garden.db）
+./run.sh
+
+# 方式 B：直接用模块
+GARDEN_PORT=8000 GARDEN_DB=./data/garden.db python3 -m garden
+```
+
+启动后打印全部模拟身份与令牌。健康检查：
+
+```bash
+curl -s http://127.0.0.1:8000/api/health
+curl -s http://127.0.0.1:8000/api/actors      # 查看模拟身份和令牌
+```
+
+另一个终端运行自带的场景演示（会在临时数据库里内嵌启动服务，自动跑完两个
+必展场景并做断言）：
+
+```bash
+python3 demo.py
+# 或指向已运行的服务：
+python3 demo.py --base-url http://127.0.0.1:8000
+```
+
+自动化测试（16 个用例，含真实 HTTP、并发竞赛、重启恢复）：
+
+```bash
+python3 -m unittest discover -s tests -v
+# 只跑几何内核：
+python3 -m unittest tests.test_geom -v
+```
+
+## 2. 模拟身份（本地模拟，非真实鉴权）
+
+所有写请求需要身份。推荐用法：请求头 `Authorization: Bearer <token>`；
+也接受 `X-Actor-Token: <token>` 或便捷的 `X-Actor-Id: <actor_id>`。
+服务首次初始化时写入以下身份（令牌也可经 `GET /api/actors` 获取）：
+
+| actor_id | 角色 | 令牌 | 说明 |
+|---|---|---|---|
+| `admin` | 园方 | `tok-admin-0001` | 唯一可登记/整份更新地图 |
+| `team-a` | 地块管理小组 | `tok-team-a-0002` | 甲小组（种子地图中管理两个不相邻矩形） |
+| `team-b` | 地块管理小组 | `tok-team-b-0003` | 乙小组 |
+| `team-c` | 地块管理小组 | `tok-team-c-0004` | 丙小组 |
+| `applicant-wang` | 工单申请人 | `tok-wang-0005` | 王师傅，工单 `WO-*` 的申请人 |
+| `applicant-li` | 工单申请人 | `tok-li-0006` | 李师傅，用于验证“本人开工/完工” |
+
+权限矩阵：
+
+| 操作 | 园方 admin | 小组（以自己身份） | 工单申请人（仅本人工单） |
+|---|---:|---:|---:|
+| 登记/整份更新分区 `POST /api/map/updates` | ✅ | 403 | 403 |
+| 提交工单 `POST /api/orders` | 403 | 403 | ✅ |
+| 签字 `POST /api/orders/{code}/consents` | 403 | ✅（只能签本小组） | 403 |
+| 开工 `POST /api/orders/{code}/start` | 403 | 403 | ✅ 仅本人工单 |
+| 完工 `POST /api/orders/{code}/complete` | 403 | 403 | ✅ 仅本人工单 |
+
+## 3. 核心业务规则与实现对应
+
+### 3.1 矩形与分区（精确、可覆盖大型园区）
+
+- 位置一律是**整数毫米半开矩形** `[x1,x2) × [y1,y2)`（JSON 中为
+  `{"x1":..,"y1":..,"x2":..,"y2":..}`，也接受 `[x1,y1,x2,y2]` 数组）。
+- 边缘接触（如 `[0,10)` 与 `[10,20)`）交集面积为 0，**不算重叠**。
+- 园方登记**一块固定矩形园地**（种子为 `[0,120000)×[0,80000)`，即 120m×80m），
+  以及覆盖整园的分区；每个分区矩形归属一个小组，**同一小组可拥有多个矩形**
+  （种子里 `team-a` 就有左右两条）。
+- 每次地图更新都是**整份替换**。提交前用坐标压缩网格校验：把所有矩形边和
+  园地边作为切线，得到若干初等单元格；园内每个单元格必须**恰好被一个分区
+  覆盖**——多一个管理人即重叠、零个即缺口，全部返回 `400 partition_not_exact`。
+- 复杂度只与矩形/边的数量有关（网格单元格数 O(n²)），**不随坐标毫米跨度或
+  地图面积增长**；`tests/test_geom.py::test_results_independent_of_millimeter_scale`
+  用 1 mm 与 10⁹ mm 同拓扑对比验证面积成比例且耗时可忽略。
+
+### 3.2 工单与作业面积
+
+- 工单有客户端编号 `code`（`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`）和一个或
+  多个园内矩形；所有矩形必须在固定园地内且边长为正。
+- 重叠部分按**同一处作业面积**处理：范围 `W` 是提交矩形的并集
+  （`garden/geom.py` 的坐标压缩并集分解），面积只计一次。
+- 同 `code` 同范围由同一申请人重复提交是安全的业务重放；同号不同范围
+  `409 order_code_conflict`；同号被其他申请人占用 `409 order_code_taken`。
+
+### 3.3 同意的时间语义（本系统的关键）
+
+每次签字记录：签字时地图版本 `v_s`、小组 `g`、以及精确的签字区域
+`C = W ∩（v_s 中 g 管理的全部矩形并集）`，以互不重叠的整数矩形片段持久化。
+
+每次整份换界（`v_{k-1} → v_k`）先算出**换手片段**集合
+`F = {p : m_{k-1}(p) ≠ m_k(p)}`，每个片段带 `old_group → new_group`。
+对每个仍处于 `open` 状态工单的每份签字 `S`：
+
+```
+新失效片段 = (F ∩ C_S) − 该签字此前已失效的全部几何
+```
+
+- 也就是说，**签字后只要某点换过管理人，该签字在该点的同意就永久失效**；
+  即使后来界线转回原小组也不复活（旧失效片段参与减法，不会被第二次换界重复
+  记账）。
+- 签字后**始终由原小组管理**的部分继续有效；矩形编号、拆分、合并本身不影响
+  同意——系统只认几何点上的管理人历史，不认矩形身份。
+- 小组可以随时对 `open` 工单**重新签字**：新签字按当前地图计算
+  `C_new = W ∩ 当前该组管理区域`，把新划入（包括“转走又转回”）的面积重新
+  纳入有效同意。
+
+工单详情实时给出：
+
+- `coverage.missing_area_mm2` 与 `coverage.missing_groups[]`：当前仍缺
+  现时有效同意的面积，以及按**当前管理人**归组的负责小组和矩形片段——这就是
+  “还需要哪些小组同意”的答案；
+- 每份签字的 `signed_area_mm2 / valid_area_mm2 / valid_rects / fragments`；
+- `consents[].invalidations[]`：每条失效对应哪次换界
+  （`map_version_seq`、`change_fragment_id`、`old_group_id → lost_to_group`、
+  受理序号、时间、面积、矩形），可事后核对“签过什么、哪次换手使哪部分失效”；
+- `timeline` 与全局 `GET /api/events` 是按 `events.seq` 排列的受理台账。
+
+### 3.4 开工、施工中换界限制、完工冻结
+
+- 只有 `coverage.consent_complete == true`（作业范围内每一处都有某份**现时
+  有效**同意）时，工单申请人才可 `POST .../start`；否则
+  `409 consent_incomplete`，响应 `details.coverage` 直接带缺面积/小组。
+- 开工时写入 `start_snapshot`：开工地图版本、当时全园管理人矩形、工单范围、
+  以及被认可的各签字有效片段。工单变为 `in_progress`。
+- 开工后园方仍可调整**其他地方**；但一次整份分区更新只要其换手片段与任何
+  `in_progress` 工单的 `W` 有正面积交集，就**整份拒绝**
+  （`409 map_update_blocked_by_active_orders`，`details.blocking_orders` 列出
+  工单与相交矩形），地图版本不前进。拒绝发生在任何写入之前的校验阶段。
+- 申请人本人 `POST .../complete` 后工单 `completed`，换界限制解除；此后地图
+  可穿过原范围变化，但已完成工单的范围、开工时管理人、签字与失效审计**全部
+  冻结保留**（系统不再为非 `open` 工单追加失效记录，且快照持久化）。
+
+### 3.5 并发受理顺序与请求号幂等
+
+- 每个写请求在服务进程内经过同一把可重入写锁，并在一个
+  `BEGIN IMMEDIATE` SQLite 事务中完成“校验→写入→回执”；SQLite 另开
+  WAL、`busy_timeout`。因此签字、换界、开工的并发执行对应**某个完整的串行
+  受理顺序**，顺序就是 `events.seq`（单调递增）。
+- 每个写请求必须带客户端 `request_no`（请求号）。`request_receipts` 表按
+  请求号保存身份、操作、规范化载荷哈希、HTTP 状态与原始响应：
+  - 同请求号 + 同身份 + 同内容 → 重放**原回执**（响应头
+    `X-Idempotent-Replay: true`，含被拒绝的业务回执）；
+  - 同请求号 + 同身份 + 不同内容 → `409 request_no_payload_mismatch`；
+  - 同请求号 + 另一身份 → `403 request_no_actor_mismatch`（冒用请求号）。
+- 业务校验失败（如缺同意、换界被拦）也会作为该请求号的回执落库，所以“同号
+  同内容重试”永远得到第一次的结论；想在状态变化后重新办理，请用**新请求号**。
+
+### 3.6 重启继续办理
+
+所有状态在 SQLite 文件中（默认 `data/garden.db`，WAL 旁生
+`garden.db-wal/-shm`）。重启进程并指向同一 `GARDEN_DB` 即恢复：身份、地图
+全部版本与换手片段、工单、签字、失效审计、事件台账与请求回执都在。
+`tests/test_api.py::test_state_survives_process_restart` 用两个服务器实例
+复用同一数据库文件验证了这一点。
+
+## 4. HTTP API 一览
+
+所有响应为 JSON；错误体形如
+`{"error":{"code":"...","message":"...","details":{...}}}`。
+
+| 方法与路径 | 身份 | 说明 |
+|---|---|---|
+| `GET /api/health` | 公开 | 健康、SQLite 版本、计数 |
+| `GET /api/actors` | 公开 | 模拟身份与令牌（本地演示用） |
+| `GET /api/me` | 任意身份 | 当前身份 |
+| `GET /api/garden` | 登录 | 固定园地矩形与面积 |
+| `GET /api/map` | 登录 | 当前地图版本、分区、相对上一版的换手片段 |
+| `GET /api/map/versions` | 登录 | 版本列表（矩形数/换手片段数） |
+| `GET /api/map/versions/{seq}` | 登录 | 指定版本详情 |
+| `POST /api/map/updates` | admin | 整份更新分区（见下） |
+| `GET /api/orders?status=&applicant_id=` | 登录 | 工单列表（含完整覆盖分析） |
+| `POST /api/orders` | applicant | 提交工单 |
+| `GET /api/orders/{code}` | 登录 | 工单完整详情（范围/覆盖/签字/审计/时间线/快照） |
+| `POST /api/orders/{code}/consents` | group | 本小组签字（body 可带 `note`） |
+| `POST /api/orders/{code}/start` | 工单申请人本人 | 确认开工 |
+| `POST /api/orders/{code}/complete` | 工单申请人本人 | 完工 |
+| `GET /api/events?limit=N` | 登录 | 全局受理台账（`seq` 倒序） |
+
+写请求体均需含 `request_no`。示例：
+
+```bash
+# 园方整份更新分区（必须恰好覆盖全园）
+curl -X POST http://127.0.0.1:8000/api/map/updates \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" -d '{
+    "request_no": "map-20261205-001",
+    "partitions": [
+      {"group_id": "team-a", "rect": {"x1": 0, "y1": 0, "x2": 50000, "y2": 80000}},
+      {"group_id": "team-b", "rect": {"x1": 50000, "y1": 0, "x2": 120000, "y2": 80000}}
+    ]
+  }'
+
+# 申请人提交跨界线工单
+curl -X POST http://127.0.0.1:8000/api/orders \
+  -H "Authorization: Bearer tok-wang-0005" -H "Content-Type: application/json" -d '{
+    "request_no": "order-0001",
+    "code": "WO-IRR-001",
+    "rects": [{"x1": 20000, "y1": 20000, "x2": 80000, "y2": 80000}]
+  }'
+
+# 小组签字 / 开工 / 完工
+curl -X POST http://127.0.0.1:8000/api/orders/WO-IRR-001/consents \
+  -H "Authorization: Bearer tok-team-a-0002" -H "Content-Type: application/json" \
+  -d '{"request_no": "sign-a-0001"}'
+curl -X POST http://127.0.0.1:8000/api/orders/WO-IRR-001/start \
+  -H "Authorization: Bearer tok-wang-0005" -H "Content-Type: application/json" \
+  -d '{"request_no": "start-0001"}'
+```
+
+## 5. 必展场景在哪里被验证
+
+- **同意跨越换界后仍部分有效（且转回不复活、重新签字补齐）**：
+  `tests/test_api.py::ApiTestCase.test_partial_consent_survives_boundary_change_and_return`
+  与 `demo.py` 场景一。数字断言（mm²）：
+  - 工单 W = `[20000,80000)²`，面积 3.6×10⁹；v2 界线 x=60000，甲签 2.4×10⁹、
+    乙签 1.2×10⁹；
+  - v3 界线移到 50000：条带 `[50000,60000)×[20000,80000)`（6×10⁸）由甲失效，
+    甲旧同意仅剩 1.8×10⁹（西部 `[20000,50000)`）；缺同意归乙；
+  - 乙补签后 v4 界线转回 60000：甲旧同意在回转条带上**仍失效**（失效记录仍 1
+    条），乙第二次签字在该条带首次失效 6×10⁸；缺同意归甲；
+  - 甲再次签字后齐备 → 开工；穿界更新被 409 拒绝；范围外调整放行；完工后
+    穿界更新放行，工单冻结在开工时的 v4 与 4 份签字。
+- **开工与换界相遇的结果**：
+  - 确定顺序两种：`test_boundary_change_then_start_is_refused_and_resign_fixes`
+    （换界先 → 开工 409 `consent_incomplete`，同请求号重放原拒绝，补签后
+    开工成功）与 `test_start_then_boundary_change_is_blocked`（开工先 → 换界
+    409 `map_update_blocked_by_active_orders`，版本不前进）；`demo.py` 场景二
+    同样依次演示两者。
+  - 真实并发：`test_concurrent_start_and_map_update_obey_one_acceptance_order`
+    每轮用屏障同时发出开工与换界，连跑 4 轮，断言只可能出现两种线性化结局
+    之一且与工单状态、地图版本一致；`demo.py` 场景三现场并发并打印实际受理
+    顺序（多次运行可观察到两种分支）。
+- 其余覆盖：几何内核 8 例（含边缘接触、并集、集合差、分区校验、尺度无关）、
+  幂等/冒用/换内容、编号冲突、角色与本人权限、分区非法输入、重启持久化。
+
+## 6. 目录结构
+
+```
+garden_irrigation/
+├── run.sh                  # 本地启动脚本
+├── demo.py                 # 端到端场景演示（内嵌服务或 --base-url）
+├── README.md
+├── data/                   # 默认 SQLite 数据目录（运行后生成 garden.db）
+├── garden/
+│   ├── geom.py             # 整数半开矩形 + 坐标压缩网格/集合运算/分区校验/换界差异
+│   ├── db.py               # SQLite schema、连接、种子身份与初始地图
+│   ├── coverage.py         # 同意有效性与缺面积/负责小组分析
+│   ├── service_core.py     # ApiError、规范化哈希、串行事务、请求回执幂等
+│   ├── service_map.py      # 地图读取、整份更新、阻断检查、失效记账
+│   ├── service_orders.py   # 工单提交/签字/开工/完工、详情与开工快照
+│   ├── service.py          # GardenService 组合门面
+│   ├── httpapi.py          # stdlib HTTP 路由、鉴权、create_server/main
+│   └── __main__.py         # python -m garden
+└── tests/
+    ├── test_geom.py        # 几何内核单测
+    └── test_api.py         # HTTP 端到端 + 并发 + 重启测试（16 例总计）
+```
+
+## 7. 运行配置与说明
+
+- 环境变量：`GARDEN_HOST`（默认 `127.0.0.1`，仅本机；如需局域网访问可设
+  `0.0.0.0`，但本项目的令牌是模拟身份，请勿暴露到公网）、`GARDEN_PORT`
+  （默认 `8000`）、`GARDEN_DB`（默认项目内 `data/garden.db`）。
+- 删除 `data/garden.db*` 即可重置到种子状态。
+- 设计上为单进程本地后端：写操作由进程内锁 + SQLite 写事务双重串行化；
+  几何算法全部基于边坐标压缩，处理量随矩形/版本数量增长，与毫米坐标跨度或
+  园区面积无关。
