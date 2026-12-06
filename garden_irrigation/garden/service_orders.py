@@ -123,6 +123,7 @@ class OrderMixin:
 
         repair_pipes: list[dict[str, Any]] = []
         lockouts: list[dict[str, Any]] = []
+        parts_section: dict[str, Any] | None = None
         if conn.execute("SELECT 1 FROM network_meta WHERE id = 1").fetchone():
             pipe_rows = conn.execute(
                 """
@@ -153,6 +154,9 @@ class OrderMixin:
                 }
                 for r in lockout_rows
             ]
+            # Spare-part holdings/installations only exist once the fixed
+            # network (and hence installable pipe positions) is registered.
+            parts_section = self.order_parts_section(conn, code)
 
         return {
             "code": order["code"],
@@ -169,6 +173,7 @@ class OrderMixin:
             "start_snapshot": snapshot,
             "repair_pipes": repair_pipes,
             "lockouts": lockouts,
+            "spare_parts": parts_section,
             "lockout": {
                 "required": bool(repair_pipes),
                 "active_count": sum(1 for lock in lockouts if lock["active"]),
@@ -509,6 +514,19 @@ class OrderMixin:
                 409, "order_status_conflict",
                 f"工单当前状态为 {order['status']}，只有施工中(in_progress)工单可以完工",
                 details={"status": order["status"]},
+            )
+
+        # Spare-part completion guard: an order still holding pieces, or whose
+        # own recalled pieces are still installed somewhere, cannot finish and
+        # release its lockout tags.  Return the surplus and replace the
+        # recalled pieces first.
+        blockers = self.completion_blockers(conn, code)
+        if blockers["blockers"]:
+            raise ApiError(
+                409, "order_completion_blocked_by_parts",
+                "工单仍有手持备件或其安装的召回件仍在位，不能办理完工和解除挂牌；"
+                "请先现场退清余料并换下仍在位的召回件",
+                details=blockers,
             )
 
         event_seq = self._insert_event(

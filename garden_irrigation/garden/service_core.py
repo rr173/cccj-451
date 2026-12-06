@@ -278,6 +278,18 @@ class GardenServiceCore:
             active_lockout_count = conn.execute(
                 "SELECT COUNT(*) AS n FROM lockouts WHERE released_at IS NULL"
             ).fetchone()["n"]
+            part_category_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM part_categories"
+            ).fetchone()["n"]
+            part_batch_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM part_batches"
+            ).fetchone()["n"]
+            recalled_batch_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM part_batches WHERE recalled = 1"
+            ).fetchone()["n"]
+            installed_part_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM installed_parts WHERE status = 'installed'"
+            ).fetchone()["n"]
         return {
             "ok": True,
             "service": "garden-irrigation",
@@ -289,5 +301,9 @@ class GardenServiceCore:
             "valves": valve_count,
             "pending_commands": pending_count,
             "active_lockouts": active_lockout_count,
+            "part_categories": part_category_count,
+            "part_batches": part_batch_count,
+            "recalled_batches": recalled_batch_count,
+            "installed_parts": installed_part_count,
             "time": utc_now_iso(),
         }

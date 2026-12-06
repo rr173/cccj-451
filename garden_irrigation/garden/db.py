@@ -227,6 +227,80 @@ CREATE INDEX IF NOT EXISTS idx_lockouts_order ON lockouts(order_code);
 -- At most one ACTIVE lockout per order/pipe; re-tagging replays the original.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_lockout_active_pair
     ON lockouts(order_code, pipe_id) WHERE released_at IS NULL;
+
+-- ----------------------------------------------------- spare parts / recall
+-- 备件品类（category）。批号在首次到货时登记，一个批号固定一个品类。
+CREATE TABLE IF NOT EXISTS part_categories (
+    category_id TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    request_no  TEXT NOT NULL,
+    accept_seq  INTEGER NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+-- 备件批号。recalled=1 即召回生效：该批不能再发料或安装；此后到货/退料
+-- 一律计入隔离在库。
+CREATE TABLE IF NOT EXISTS part_batches (
+    batch_no           TEXT PRIMARY KEY,
+    category_id        TEXT NOT NULL REFERENCES part_categories(category_id),
+    request_no         TEXT NOT NULL,
+    accept_seq         INTEGER NOT NULL,
+    created_at         TEXT NOT NULL,
+    recalled           INTEGER NOT NULL DEFAULT 0,
+    recall_request_no  TEXT,
+    recall_accept_seq  INTEGER,
+    recall_created_at  TEXT,
+    recall_reason      TEXT
+);
+
+-- 数量台账（只追加）。每个批号的守恒不变量：
+--   累计到货 = 在库总量 + 各工单手持总量 + 当前在装总量 + 累计废件总量
+-- 在库可用/隔离的区分由 part_batches.recalled 实时决定，台账不重复记账。
+CREATE TABLE IF NOT EXISTS part_stock_ledger (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_no         TEXT NOT NULL REFERENCES part_batches(batch_no),
+    movement_type    TEXT NOT NULL CHECK (movement_type IN
+                         ('arrival','issue','return','install','scrap')),
+    warehouse_change INTEGER NOT NULL,   -- 在库桶有符号变化（可用+隔离合计）
+    held_change      INTEGER NOT NULL,   -- 工单手持桶有符号变化
+    installed_change INTEGER NOT NULL,   -- 当前在装桶有符号变化
+    scrapped_change  INTEGER NOT NULL,   -- 累计废件桶有符号变化（只增不减）
+    order_code       TEXT REFERENCES orders(code),
+    request_no       TEXT NOT NULL,
+    accept_seq       INTEGER NOT NULL,
+    created_at       TEXT NOT NULL,
+    note             TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_stock_batch ON part_stock_ledger(batch_no);
+CREATE INDEX IF NOT EXISTS idx_stock_order ON part_stock_ledger(order_code);
+
+-- 安装记录：每个位置（管段+安装位编号）至多一条 status='installed' 的记录；
+-- 换件把旧记录置为 removed 并登记废件，新记录拿到自己的 record_id。
+CREATE TABLE IF NOT EXISTS installed_parts (
+    record_id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_no              TEXT NOT NULL REFERENCES part_batches(batch_no),
+    category_id           TEXT NOT NULL REFERENCES part_categories(category_id),
+    pipe_id               INTEGER NOT NULL REFERENCES network_pipes(pipe_id),
+    position_no           TEXT NOT NULL,
+    order_code            TEXT NOT NULL REFERENCES orders(code),
+    status                TEXT NOT NULL CHECK (status IN ('installed','removed')),
+    expected_record_id    INTEGER,   -- 提交时预期的当前记录；NULL 表示空位新装
+    replaced_record_id    INTEGER REFERENCES installed_parts(record_id),
+    request_no            TEXT NOT NULL,
+    accept_seq            INTEGER NOT NULL,
+    installed_at          TEXT NOT NULL,
+    removed_at            TEXT,
+    removed_accept_seq    INTEGER,
+    removed_by_order_code TEXT REFERENCES orders(code)
+);
+-- 同一处安装位同时至多一条在装记录。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_installed_active_position
+    ON installed_parts(pipe_id, position_no) WHERE status = 'installed';
+-- 每批每个位置（全历史）至多操作一次。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_installed_batch_position
+    ON installed_parts(batch_no, pipe_id, position_no);
+CREATE INDEX IF NOT EXISTS idx_installed_order ON installed_parts(order_code);
+CREATE INDEX IF NOT EXISTS idx_installed_batch ON installed_parts(batch_no);
 """
 
 # Fixed garden: 120000 mm x 80000 mm = 120 m x 80 m.  Coordinates are large

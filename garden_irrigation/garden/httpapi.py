@@ -26,9 +26,11 @@ ORDER_DETAIL_RE = re.compile(r"^/api/orders/([^/]+)$")
 ORDER_CONSENT_RE = re.compile(r"^/api/orders/([^/]+)/consents$")
 ORDER_START_RE = re.compile(r"^/api/orders/([^/]+)/start$")
 ORDER_COMPLETE_RE = re.compile(r"^/api/orders/([^/]+)/complete$")
+ORDER_INSTALL_RE = re.compile(r"^/api/orders/([^/]+)/parts/install$")
 VERSION_DETAIL_RE = re.compile(r"^/api/map/versions/(\d+)$")
 COMMAND_DETAIL_RE = re.compile(r"^/api/network/commands/(\d+)$")
 COMMAND_REPORT_RE = re.compile(r"^/api/network/commands/(\d+)/report$")
+BATCH_DETAIL_RE = re.compile(r"^/api/parts/batches/([^/]+)$")
 
 MAX_BODY_BYTES = 20 * 1024 * 1024
 
@@ -170,6 +172,15 @@ def make_handler(service: GardenService):
                             "POST /api/network/commands/{id}/report (admin)",
                             "POST /api/network/lockouts (admin)",
                             "POST /api/network/valves/reopen-batch (admin)",
+                            "POST /api/parts/categories (admin)",
+                            "GET /api/parts/categories",
+                            "POST /api/parts/batches/arrivals (admin)",
+                            "GET /api/parts/batches",
+                            "GET /api/parts/batches/{batch_no}",
+                            "POST /api/parts/issue (admin)",
+                            "POST /api/parts/return (admin)",
+                            "POST /api/parts/recall (admin)",
+                            "POST /api/orders/{code}/parts/install (owner applicant)",
                             "GET /api/events",
                         ],
                     })
@@ -206,6 +217,30 @@ def make_handler(service: GardenService):
                 elif (m := ORDER_DETAIL_RE.match(path)):
                     code = unquote(m.group(1))
                     self._send_json(200, {"order": self.service.get_order(code)})
+                elif path == "/api/parts/categories":
+                    self._send_json(200, self.service.list_categories())
+                elif path == "/api/parts/batches":
+                    recalled_param = query.get("recalled")
+                    recalled = None
+                    if recalled_param is not None:
+                        if recalled_param not in ("true", "false"):
+                            raise ApiError(
+                                400, "invalid_query_param",
+                                "recalled 查询参数只能是 true 或 false",
+                            )
+                        recalled = recalled_param == "true"
+                    self._send_json(
+                        200,
+                        self.service.list_batches(
+                            category_id=query.get("category_id"),
+                            recalled=recalled,
+                        ),
+                    )
+                elif (m := BATCH_DETAIL_RE.match(path)):
+                    batch_no = unquote(m.group(1))
+                    self._send_json(
+                        200, {"batch": self.service.batch_payload(batch_no)}
+                    )
                 elif path == "/api/events":
                     self._send_json(
                         200, self.service.list_events(limit=query.get("limit", 200))
@@ -291,6 +326,83 @@ def make_handler(service: GardenService):
                         lambda conn, payload: self.service.apply_command_report(
                             conn, actor, body["request_no"].strip(),
                             {**payload, "command_id": command_id},
+                        ),
+                    )
+                    return
+
+                if path == "/api/parts/categories":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/parts/categories",
+                        lambda conn, payload: self.service.apply_create_category(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                if path == "/api/parts/batches/arrivals":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/parts/batches/arrivals",
+                        lambda conn, payload: self.service.apply_batch_arrival(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                if path == "/api/parts/issue":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/parts/issue",
+                        lambda conn, payload: self.service.apply_issue_parts(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                if path == "/api/parts/return":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/parts/return",
+                        lambda conn, payload: self.service.apply_return_parts(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                if path == "/api/parts/recall":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/parts/recall",
+                        lambda conn, payload: self.service.apply_recall_batch(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                m = ORDER_INSTALL_RE.match(path)
+                if m:
+                    code = unquote(m.group(1))
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "applicant")
+                    # The path identifies the order; a mismatched body field
+                    # is rejected rather than silently overriding it.
+                    body_code = body.get("order_code")
+                    if body_code is not None and body_code != code:
+                        raise ApiError(
+                            400, "order_code_mismatch",
+                            "请求体中的 order_code 与路径工单编号不一致",
+                        )
+                    self._run_mutation(
+                        body, actor, f"POST /api/orders/{{code}}/parts/install:{code}",
+                        lambda conn, payload: self.service.apply_install_parts(
+                            conn, actor, body["request_no"].strip(),
+                            {**payload, "order_code": code},
                         ),
                     )
                     return

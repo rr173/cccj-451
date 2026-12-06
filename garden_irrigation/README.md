@@ -37,11 +37,13 @@ curl -s http://127.0.0.1:8000/api/actors      # 查看模拟身份和令牌
 python3 demo.py
 # 停水挂牌与分批复水场景（共享隔离、现场回报延迟）：
 python3 demo_network.py
+# 备件按批次领用、装换与召回场景（完工守卫、跨工单换件）：
+python3 demo_parts.py
 # 或指向已运行的服务：
 python3 demo.py --base-url http://127.0.0.1:8000
 ```
 
-自动化测试（29 个用例，含真实 HTTP、并发竞赛、重启恢复）：
+自动化测试（42 个用例，含真实 HTTP、并发竞赛、重启恢复）：
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -49,6 +51,8 @@ python3 -m unittest discover -s tests -v
 python3 -m unittest tests.test_geom -v
 # 只跑管网挂牌/复水：
 python3 -m unittest tests.test_network -v
+# 只跑备件批号领用/装换/召回：
+python3 -m unittest tests.test_parts -v
 ```
 
 ## 2. 模拟身份（本地模拟，非真实鉴权）
@@ -75,6 +79,8 @@ python3 -m unittest tests.test_network -v
 | 签字 `POST /api/orders/{code}/consents` | 403 | ✅（只能签本小组） | 403 |
 | 开工 `POST /api/orders/{code}/start` | 403 | 403 | ✅ 仅本人工单 |
 | 完工 `POST /api/orders/{code}/complete` | 403 | 403 | ✅ 仅本人工单 |
+| 备件品类/到货/发退料/召回 `POST /api/parts/*` | ✅ | 403 | 403 |
+| 安装/换件 `POST /api/orders/{code}/parts/install` | 403 | 403 | ✅ 仅本人且施工中工单 |
 
 ## 3. 核心业务规则与实现对应
 
@@ -260,7 +266,99 @@ python3 -m unittest tests.test_network -v
   回报冲突/重复/迟到、开工验牌与完工解牌、权重→阀数→字典序择优、并发回报线性
   化、请求号幂等与重启持久化（共 13 个管网用例）。
 
-## 5. HTTP API 一览
+## 5. 备件按批号领用、装换与召回
+
+第三套规则围绕**备件批号**展开（`garden/service_parts.py` 服务 + 只追加的
+数量台账）。园方收到供货商召回通知时，要能回答：这一批还剩多少在库房、多少
+在维修人员手上、当前装在哪些管段的哪些安装位、哪些仍需换下。
+
+### 5.1 批号、品类与只追加数量台账
+
+- 园方先登记**备件品类**（`POST /api/parts/categories`，如 `VALVE-100`），
+  再按**批号**登记到货（`POST /api/parts/batches/arrivals`）。同一批号可
+  **分次到货**、数量累加，但**品类固定**：对已存在批号报不同品类直接
+  `409 batch_category_fixed`；首次到货引用不存在的品类 `404 category_not_found`。
+- 所有数量都是**正整数件**。数量变化全部写只追加表 `part_stock_ledger`，
+  每行带在库/手持/在装/废件四个桶的有符号变化（四者之和恒为 0）。每个批号
+  守恒不变量：
+  `累计到货 = 在库总量 + 各工单手持总量 + 当前在装总量 + 累计废件总量`。
+- 在库的**可用/隔离**区分不另记账，而由批号召回标记实时推导：未召回批的在库
+  即可用；召回批的在库全部隔离。因此**召回之后的到货、退料自动计入隔离库存**。
+
+### 5.2 发料与退料（多批次、整批成败）
+
+- 园方从可用库存向**尚未完工**（`open`/`in_progress`）的管段检修工单发料
+  （`POST /api/parts/issue`），或确认工单把手上**未安装余料**退回
+  （`POST /api/parts/return`）。一次请求可含多个批号条目。
+- **任一条目不成立就整次拒绝、不写任何台账**：未知批号 `404 batch_not_found`、
+  可用库存不足 `409 insufficient_available_stock`、手持不足
+  `409 insufficient_held_parts`、同请求批号重复 `400 duplicate_batch_in_request`、
+  向已完工工单办理 `409 order_not_unfinished`。
+- 退料回到**该批自己的在库桶**，再按该批当前召回状态处置（召回批退料即隔离），
+  手持数量按 `order_code + batch_no` 独立追踪。
+
+### 5.3 安装与换件（记录号身份是关键）
+
+申请人本人可为**施工中**工单登记一批安装或换件
+（`POST /api/orders/{code}/parts/install`）。每条目提交：检修管段 `pipe_id`、
+安装位编号 `position_no`（正整数或字符串，统一按字符串识别）、实际使用批号
+`batch_no`，以及该安装位**预期的当前安装记录编号** `expected_record_id`——
+空位必须明确写 `null`（缺键 `400 missing_expected_record_id`）。
+
+- 安装位按**管段 + 编号**识别，每个位置同时至多一条在装记录（部分唯一索引）；
+  **每批每个位置全历史至多操作一次**（`409 batch_position_already_operated`）。
+- 服务为**每次安装返回自己的记录编号** `record_id`。换件必须对上**当时仍在装
+  的那条记录**：预期 `null` 但位置有人 `409 position_not_empty`；预期号与当前
+  在装号不符 `409 expected_record_mismatch`（响应给出实际记录号）。哪怕同批次
+  换过一回，新旧记录编号也始终区分。
+- 每个位置装一件；**换件须用相同品类**，否则 `409 category_mismatch`。
+- 被换下的件**登记为废件**（台账 `scrap` 移动、安装记录置 `removed` 并记录
+  拆换工单），不能再发给其他工单。
+- 安装位置必须落在**本工单的检修管段**内（`409 pipe_outside_order_scope`），
+  且必须能从本工单手上**足量取得未召回备件**（召回批 `409 batch_recalled`，
+  含已发到手上的件；数量不足 `409 insufficient_held_parts`）。
+- **整批安装和换件一起生效**：先把本批所有被替换记录置 `removed`，再统一插入
+  新记录与台账；任何一条校验失败整批拒绝、现场不变。
+
+### 5.4 召回、待换清单与查询
+
+- 园方按批号发布召回（`POST /api/parts/recall`，可带 `reason`）。生效后该批
+  **不能再发料或安装**——包括此前已发到工单手上的件；同批后来的到货/退回仍
+  计入隔离库存。重复发布召回返回业务重放（`business_replay: true`）。
+- 批号全景 `GET /api/parts/batches/{batch_no}` 返回：
+  - `quantity`：`arrived_total / warehouse_total / available / quarantined /
+    held_total / installed_total / scrapped_total`；
+  - `held_by_order`：仍由各工单持有的件数；
+  - `installed`：**当前装有该批**的管段、安装位，以及**是哪张工单装的**；
+  - `pending_replacement`：**待换清单**——当前在装且属召回批的位置；已拆件
+    自然从清单消失；
+  - `removed_records`：已拆下件的**原安装及拆换记录**（安装工单、拆换工单、
+    被替换记录号、时间），可事后追溯。
+- 列表 `GET /api/parts/batches?category_id=&recalled=true|false`，品类列表
+  `GET /api/parts/categories`。同一处若先由甲工单（已完工）安装、后由乙工单
+  换掉，召回**按当前在装情况**列报：旧批号进入废件与 `removed_records`，
+  待换清单只看当前在装记录。
+
+### 5.5 完工与解除挂牌守卫、跨工单换件
+
+- 工单只要**还有手持备件**（`held_parts`），或**它装的召回件仍在位**
+  （`recalled_parts_installed`），就不能办理完工、也就不能解除挂牌：
+  `409 order_completion_blocked_by_parts`，`details` 列出具体手持件与在装召回件。
+  现场退清余料并换下仍在位的召回件后即可继续办理。
+- **召回已经完工工单所装备件**时，可以用另一张**覆盖相应管段**的检修工单换件：
+  新工单对同管段独立挂牌、开工，凭当前仍在装的记录号办理换件；拆换记录同时
+  保留原安装工单与实际拆换工单。
+
+### 5.6 并发、幂等与持久化
+
+发退料、安装、召回与完工都走与地图/管网相同的**进程内写锁 + `BEGIN IMMEDIATE`
+事务**，在一个完整受理顺序（`events.seq`）内完成“校验→写入→回执”，因此数量、
+安装位置、工单状态与挂牌共同符合某个线性化结局（如召回与安装并发时，只有
+“召回先生效则安装被拒”或“安装先生效则进入待换清单”两种一致结果）。全部写请求
+沿用模拟身份与 `request_no` 请求号幂等回执，状态落 SQLite，**重启后能继续追踪
+和办理**（`tests/test_parts.py` 含真实并发竞赛与跨重启用例）。
+
+## 6. HTTP API 一览
 
 所有响应为 JSON；错误体形如
 `{"error":{"code":"...","message":"...","details":{...}}}`。
@@ -288,6 +386,15 @@ python3 -m unittest tests.test_network -v
 | `POST /api/network/commands/{id}/report` | admin | 现场回报 `done` / `no_action` |
 | `POST /api/network/lockouts` | admin | 工单停水挂牌（全部可能阀位下断水） |
 | `POST /api/network/valves/reopen-batch` | admin | 服务择优办理一批开阀复水（允许空批） |
+| `POST /api/parts/categories` | admin | 登记备件品类 |
+| `GET /api/parts/categories` | 登录 | 备件品类列表 |
+| `POST /api/parts/batches/arrivals` | admin | 按批号登记到货（同批可分次到货，品类固定） |
+| `GET /api/parts/batches` | 登录 | 批号列表（可按 `category_id` / `recalled` 过滤） |
+| `GET /api/parts/batches/{batch_no}` | 登录 | 批号全景：可用/隔离在库、各工单手持、当前在装、待换清单、拆换记录 |
+| `POST /api/parts/issue` | admin | 向未完工工单发料（多批次，整批成败） |
+| `POST /api/parts/return` | admin | 确认工单退回未安装余料（整批成败） |
+| `POST /api/parts/recall` | admin | 按批号发布召回 |
+| `POST /api/orders/{code}/parts/install` | 工单申请人本人 | 登记一批安装/换件（含预期记录号，空位写 null） |
 | `GET /api/events?limit=N` | 登录 | 全局受理台账（`seq` 倒序） |
 
 写请求体均需含 `request_no`。示例：
@@ -347,9 +454,51 @@ curl -X POST http://127.0.0.1:8000/api/network/lockouts \
 curl -X POST http://127.0.0.1:8000/api/network/valves/reopen-batch \
   -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" \
   -d '{"request_no": "reopen-0001"}'
+
+# 备件品类与批号到货（同一批号可分次到货，品类固定）
+curl -X POST http://127.0.0.1:8000/api/parts/categories \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" -d '{
+    "request_no": "cat-0001", "category_id": "VALVE-100", "name": "100mm 灌溉截止阀"
+  }'
+curl -X POST http://127.0.0.1:8000/api/parts/batches/arrivals \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" -d '{
+    "request_no": "arr-0001", "batch_no": "LOT-2026-A",
+    "category_id": "VALVE-100", "quantity": 10
+  }'
+
+# 多批次发料 / 余料退料（任一项不成立整次拒绝）
+curl -X POST http://127.0.0.1:8000/api/parts/issue \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" -d '{
+    "request_no": "issue-0001", "order_code": "WO-IRR-001",
+    "items": [{"batch_no": "LOT-2026-A", "quantity": 4}]
+  }'
+curl -X POST http://127.0.0.1:8000/api/parts/return \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" -d '{
+    "request_no": "return-0001", "order_code": "WO-IRR-001",
+    "items": [{"batch_no": "LOT-2026-A", "quantity": 1}]
+  }'
+
+# 申请人本人登记安装/换件：空位写 null；换件给当前在装记录号
+curl -X POST http://127.0.0.1:8000/api/orders/WO-IRR-001/parts/install \
+  -H "Authorization: Bearer tok-wang-0005" -H "Content-Type: application/json" -d '{
+    "request_no": "inst-0001",
+    "entries": [
+      {"pipe_id": 5, "position_no": "P-01", "batch_no": "LOT-2026-A",
+       "expected_record_id": null}
+    ]
+  }'
+
+# 园方按批号召回；查询批号全景（可用/隔离、手持、在装、待换清单）
+curl -X POST http://127.0.0.1:8000/api/parts/recall \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" -d '{
+    "request_no": "recall-0001", "batch_no": "LOT-2026-A",
+    "reason": "供货商铸造裂纹通知"
+  }'
+curl -s http://127.0.0.1:8000/api/parts/batches/LOT-2026-A \
+  -H "Authorization: Bearer tok-admin-0001"
 ```
 
-## 6. 必展场景在哪里被验证
+## 7. 必展场景在哪里被验证
 
 - **同意跨越换界后仍部分有效（且转回不复活、重新签字补齐）**：
   `tests/test_api.py::ApiTestCase.test_partial_consent_survives_boundary_change_and_return`
@@ -381,35 +530,45 @@ curl -X POST http://127.0.0.1:8000/api/network/valves/reopen-batch \
   指令未决时再办复水只得空批，迟到的 `no_action/done` 独立结算，湿节点按实际
   阀位变化，完工只解除本工单挂牌。另有 12 个管网用例覆盖登记校验、持续供水
   拦截、未决不确定性拒挂牌、回报冲突/重复、择优规则、并发回报与重启持久化。
+- **备件批号领用、装换与召回闭环**：`tests/test_parts.py`（14 例）与
+  `demo_parts.py`。覆盖：分次到货与品类固定、多批次发/退料的整批原子性与库存
+  守恒、安装/换件的记录号身份（预期不符、同批每位一次、同品类换件、废件登记）、
+  召回后停发停装与在库隔离、待换清单随当前在装列报、完工守卫（手持件/在位召回件）、
+  **已完工工单召回件由覆盖同管段的另一张工单换件**、召回对安装的真实并发竞赛
+  （4 轮屏障，只有两种线性化结局）、发料对完工的并发竞赛，以及跨重启的台账、
+  待换清单与请求号幂等。
 
-## 7. 目录结构
+## 8. 目录结构
 
 ```
 garden_irrigation/
 ├── run.sh                  # 本地启动脚本
 ├── demo.py                 # 分区同意/开工换界端到端演示
 ├── demo_network.py         # 停水挂牌/分批复水/延迟回报端到端演示
+├── demo_parts.py           # 备件批号领用/装换/召回/完工守卫端到端演示
 ├── README.md
 ├── data/                   # 默认 SQLite 数据目录（运行后生成 garden.db）
 ├── garden/
 │   ├── geom.py             # 整数半开矩形 + 坐标压缩网格/集合运算/分区校验/换界差异
 │   ├── network.py          # 管网图引擎：有水 BFS、可能阀位世界枚举、挂牌断水判定
-│   ├── db.py               # SQLite schema（含管网/阀/指令/挂牌表）、连接、种子
+│   ├── db.py               # SQLite schema（含管网/挂牌/备件批号/台账/安装记录表）
 │   ├── coverage.py         # 同意有效性与缺面积/负责小组分析
 │   ├── service_core.py     # ApiError、规范化哈希、串行事务、请求回执幂等
 │   ├── service_map.py      # 地图读取、整份更新、阻断检查、失效记账
 │   ├── service_network.py  # 管网登记、关阀批次、回报、挂牌、复水择优
-│   ├── service_orders.py   # 工单提交/签字/开工（验牌）/完工（解牌）、详情
+│   ├── service_orders.py   # 工单提交/签字/开工（验牌）/完工（备件守卫+解牌）、详情
+│   ├── service_parts.py    # 品类/批号到货、发退料、安装换件、召回、批号全景查询
 │   ├── service.py          # GardenService 组合门面
 │   ├── httpapi.py          # stdlib HTTP 路由、鉴权、create_server/main
 │   └── __main__.py         # python -m garden
 └── tests/
     ├── test_geom.py        # 几何内核单测
     ├── test_api.py         # 地图/工单 HTTP 端到端 + 并发 + 重启（16 例）
-    └── test_network.py     # 管网挂牌/复水/回报/并发/重启（13 例）
+    ├── test_network.py     # 管网挂牌/复水/回报/并发/重启（13 例）
+    └── test_parts.py       # 备件批号领用/装换/召回/并发/重启（14 例）
 ```
 
-## 8. 运行配置与说明
+## 9. 运行配置与说明
 
 - 环境变量：`GARDEN_HOST`（默认 `127.0.0.1`，仅本机；如需局域网访问可设
   `0.0.0.0`，但本项目的令牌是模拟身份，请勿暴露到公网）、`GARDEN_PORT`
