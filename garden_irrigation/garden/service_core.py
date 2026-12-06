@@ -290,6 +290,18 @@ class GardenServiceCore:
             installed_part_count = conn.execute(
                 "SELECT COUNT(*) AS n FROM installed_parts WHERE status = 'installed'"
             ).fetchone()["n"]
+            water_scheme_enabled = conn.execute(
+                "SELECT 1 AS n FROM water_scheme WHERE id = 1"
+            ).fetchone() is not None
+            water_bill_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM water_bills"
+            ).fetchone()["n"]
+            water_adjustment_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM water_adjustments"
+            ).fetchone()["n"]
+            water_payment_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM water_payments"
+            ).fetchone()["n"]
         return {
             "ok": True,
             "service": "garden-irrigation",
@@ -305,5 +317,9 @@ class GardenServiceCore:
             "part_batches": part_batch_count,
             "recalled_batches": recalled_batch_count,
             "installed_parts": installed_part_count,
+            "water_scheme_enabled": water_scheme_enabled,
+            "water_bills": water_bill_count,
+            "water_adjustments": water_adjustment_count,
+            "water_payments": water_payment_count,
             "time": utc_now_iso(),
         }

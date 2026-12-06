@@ -301,6 +301,153 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_installed_batch_position
     ON installed_parts(batch_no, pipe_id, position_no);
 CREATE INDEX IF NOT EXISTS idx_installed_order ON installed_parts(order_code);
 CREATE INDEX IF NOT EXISTS idx_installed_batch ON installed_parts(batch_no);
+
+-- ------------------------------------------------------- water settlement
+-- 用水结算：园方一次启用一套计费表（一块总表 + 绑定到既有管网用水点的若干分表）。
+-- 时间一律 UTC 整秒（epoch seconds）；金额一律整数分；读数为非负整数升。
+CREATE TABLE IF NOT EXISTS water_scheme (
+    id             INTEGER PRIMARY KEY CHECK (id = 1),
+    start_at       INTEGER NOT NULL,          -- 统一起算时刻（UTC 月初 00:00:00）
+    start_month    TEXT NOT NULL,             -- 'YYYY-MM'
+    unit_price_fen INTEGER NOT NULL,          -- 全园单价：正整数分/升
+    request_no     TEXT NOT NULL,
+    accept_seq     INTEGER NOT NULL,
+    created_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS water_meters (
+    meter_id         TEXT PRIMARY KEY,
+    meter_role       TEXT NOT NULL CHECK (meter_role IN ('master','sub')),
+    idx              INTEGER NOT NULL,
+    outlet_id        TEXT,                    -- 分表绑定的既有 outlet 节点
+    initial_reading  INTEGER NOT NULL CHECK (initial_reading >= 0),  -- 起算时刻累计读数（固定）
+    initial_group_id TEXT,                    -- 分表初始付费小组（固定）
+    request_no       TEXT NOT NULL,
+    accept_seq       INTEGER NOT NULL,
+    created_at       TEXT NOT NULL
+);
+-- 不同分表必须绑定不同用水点；总表不绑定用水点。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_water_meter_outlet
+    ON water_meters(outlet_id) WHERE outlet_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_water_meter_master
+    ON water_meters(meter_role) WHERE meter_role = 'master';
+
+-- 抄表读数的版本化记录。同一 (meter_id, at_sec) 的最高 version 即当前有效读数：
+-- 补录新时刻产生 version=1；更正已有时刻必须引用当前版本，追加 version+1，
+-- 旧版本行永久保留，使账单/调整可以核对出账时采用的读数版本。
+CREATE TABLE IF NOT EXISTS water_reading_records (
+    record_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    meter_id      TEXT NOT NULL REFERENCES water_meters(meter_id),
+    at_sec        INTEGER NOT NULL,
+    reading       INTEGER NOT NULL CHECK (reading >= 0),
+    version       INTEGER NOT NULL,
+    kind          TEXT NOT NULL CHECK (kind IN ('initial','record','correct')),
+    supersedes_id INTEGER REFERENCES water_reading_records(record_id),
+    request_no    TEXT NOT NULL,
+    accept_seq    INTEGER NOT NULL,
+    created_at    TEXT NOT NULL,
+    UNIQUE (meter_id, at_sec, version)
+);
+CREATE INDEX IF NOT EXISTS idx_water_reading_slot
+    ON water_reading_records(meter_id, at_sec);
+
+-- 分表付费责任交接的版本化记录：同一 (meter_id, at_sec) 至多一条当前有效交接；
+-- 交接可补登（version=1）或更正（引用当前版本追加新版本）。
+CREATE TABLE IF NOT EXISTS water_handover_records (
+    record_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    meter_id      TEXT NOT NULL REFERENCES water_meters(meter_id),
+    at_sec        INTEGER NOT NULL,           -- 从该时刻起由 group_id 付费
+    group_id      TEXT NOT NULL,
+    version       INTEGER NOT NULL,
+    supersedes_id INTEGER REFERENCES water_handover_records(record_id),
+    request_no    TEXT NOT NULL,
+    accept_seq    INTEGER NOT NULL,
+    created_at    TEXT NOT NULL,
+    UNIQUE (meter_id, at_sec, version)
+);
+CREATE INDEX IF NOT EXISTS idx_water_handover_slot
+    ON water_handover_records(meter_id, at_sec);
+
+-- 月度账单：每个 UTC 自然月至多一张，必须按顺序出账；账单内容不可变，
+-- 出账后的更正通过 water_adjustments 签出差额。
+CREATE TABLE IF NOT EXISTS water_bills (
+    bill_id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    bill_no             TEXT NOT NULL UNIQUE,   -- 'WB-YYYY-MM'
+    month               TEXT NOT NULL UNIQUE,   -- 'YYYY-MM'
+    period_start        INTEGER NOT NULL,       -- 月初整秒（含）
+    period_end          INTEGER NOT NULL,       -- 下月初整秒（不含）
+    unit_price_fen      INTEGER NOT NULL,
+    master_usage_n      INTEGER NOT NULL,       -- 总表精确用量（有理数 n/d 升）
+    master_usage_d      INTEGER NOT NULL,
+    master_exact_fee_n  INTEGER NOT NULL,       -- 总表精确费用（有理数 n/d 分）
+    master_exact_fee_d  INTEGER NOT NULL,
+    master_fee_floor    INTEGER NOT NULL,       -- 总表费用向下取整到分 = 分配总额
+    allocated_total_fen INTEGER NOT NULL,       -- 各方分配整数分之和（等于 master_fee_floor）
+    snapshot_json       TEXT NOT NULL,          -- 出账时读数/交接版本、分段与核算明细
+    request_no          TEXT NOT NULL,
+    accept_seq          INTEGER NOT NULL,
+    created_at          TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS water_bill_lines (
+    line_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    bill_id      INTEGER NOT NULL REFERENCES water_bills(bill_id),
+    party_type   TEXT NOT NULL CHECK (party_type IN ('group','garden')),
+    group_id     TEXT,                          -- 园方行为 NULL
+    idx          INTEGER NOT NULL,
+    usage_n      INTEGER NOT NULL,              -- 精确用量（有理数）
+    usage_d      INTEGER NOT NULL,
+    exact_fee_n  INTEGER NOT NULL,              -- 精确应计费用（有理数，分）
+    exact_fee_d  INTEGER NOT NULL,
+    base_fen     INTEGER NOT NULL,              -- 各方整数分（精确费用向下取整）
+    remainder_n  INTEGER NOT NULL,              -- 剩余小数部分（精确分数）
+    remainder_d  INTEGER NOT NULL,
+    bonus_fen    INTEGER NOT NULL DEFAULT 0,    -- 最大余数分配补的一分（0/1）
+    amount_fen   INTEGER NOT NULL               -- 最终账单金额（整数分）
+);
+CREATE INDEX IF NOT EXISTS idx_water_bill_lines_group
+    ON water_bill_lines(group_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_water_bill_line_party
+    ON water_bill_lines(bill_id, party_type, COALESCE(group_id, ''));
+
+-- 补正产生的调整单：一张补正申报可对多个已出账月份各签一张调整单，
+-- 每张只记非零差额行；调整单保存重新核算后的完整快照以备核对新版本。
+CREATE TABLE IF NOT EXISTS water_adjustments (
+    adjustment_id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    adjustment_no            TEXT NOT NULL UNIQUE,  -- 'WA-YYYY-MM-<accept_seq>'
+    bill_id                  INTEGER NOT NULL REFERENCES water_bills(bill_id),
+    month                    TEXT NOT NULL,
+    correction_request_no    TEXT NOT NULL,
+    accept_seq               INTEGER NOT NULL,
+    recompute_snapshot_json  TEXT NOT NULL,
+    created_at               TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_water_adjustments_bill ON water_adjustments(bill_id);
+
+CREATE TABLE IF NOT EXISTS water_adjustment_lines (
+    adj_line_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    adjustment_id         INTEGER NOT NULL REFERENCES water_adjustments(adjustment_id),
+    party_type            TEXT NOT NULL CHECK (party_type IN ('group','garden')),
+    group_id              TEXT,
+    previous_net_fen      INTEGER NOT NULL,  -- 原账单 + 历次调整的净额
+    recomputed_amount_fen INTEGER NOT NULL,  -- 按补正后状态重新核算的分配金额
+    delta_fen             INTEGER NOT NULL    -- 签出差额 = 重算 - 此前净额（可负）
+);
+CREATE INDEX IF NOT EXISTS idx_water_adjustment_lines_group
+    ON water_adjustment_lines(group_id);
+
+-- 小组缴款回执：正整数分，办理时金额不得超过该组当前欠费。
+CREATE TABLE IF NOT EXISTS water_payments (
+    payment_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    payment_no          TEXT NOT NULL UNIQUE,  -- 'PAY-<accept_seq>'
+    group_id            TEXT NOT NULL,
+    amount_fen          INTEGER NOT NULL CHECK (amount_fen > 0),
+    balance_before_fen  INTEGER NOT NULL,      -- 办理前余额（正=欠费，负=预存）
+    request_no          TEXT NOT NULL,
+    accept_seq          INTEGER NOT NULL,
+    created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_water_payments_group ON water_payments(group_id);
 """
 
 # Fixed garden: 120000 mm x 80000 mm = 120 m x 80 m.  Coordinates are large

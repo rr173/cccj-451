@@ -31,6 +31,9 @@ VERSION_DETAIL_RE = re.compile(r"^/api/map/versions/(\d+)$")
 COMMAND_DETAIL_RE = re.compile(r"^/api/network/commands/(\d+)$")
 COMMAND_REPORT_RE = re.compile(r"^/api/network/commands/(\d+)/report$")
 BATCH_DETAIL_RE = re.compile(r"^/api/parts/batches/([^/]+)$")
+WATER_BILL_DETAIL_RE = re.compile(r"^/api/water/bills/([^/]+)$")
+WATER_ADJUSTMENT_DETAIL_RE = re.compile(r"^/api/water/adjustments/([^/]+)$")
+WATER_PAYMENT_DETAIL_RE = re.compile(r"^/api/water/payments/([^/]+)$")
 
 MAX_BODY_BYTES = 20 * 1024 * 1024
 
@@ -181,6 +184,19 @@ def make_handler(service: GardenService):
                             "POST /api/parts/return (admin)",
                             "POST /api/parts/recall (admin)",
                             "POST /api/orders/{code}/parts/install (owner applicant)",
+                            "POST /api/water/scheme (admin, once)",
+                            "GET /api/water/scheme (admin)",
+                            "POST /api/water/corrections (admin, batch)",
+                            "POST /api/water/bills (admin, monthly)",
+                            "GET /api/water/bills",
+                            "GET /api/water/bills/{bill_no}",
+                            "GET /api/water/adjustments",
+                            "GET /api/water/adjustments/{adjustment_no}",
+                            "POST /api/water/payments (admin)",
+                            "GET /api/water/payments",
+                            "GET /api/water/payments/{payment_no}",
+                            "GET /api/water/balances (admin)",
+                            "GET /api/water/my/settlement (group)",
                             "GET /api/events",
                         ],
                     })
@@ -241,6 +257,40 @@ def make_handler(service: GardenService):
                     self._send_json(
                         200, {"batch": self.service.batch_payload(batch_no)}
                     )
+                elif path == "/api/water/scheme":
+                    if actor["role"] != "admin":
+                        raise ApiError(403, "forbidden_role",
+                                       "计费表方案仅园方 admin 可查；小组请用 "
+                                       "GET /api/water/my/settlement")
+                    self._send_json(200, self.service.scheme_payload())
+                elif path == "/api/water/balances":
+                    if actor["role"] != "admin":
+                        raise ApiError(403, "forbidden_role",
+                                       "各组欠费/预存总览仅园方 admin 可查；"
+                                       "小组请用 GET /api/water/my/settlement")
+                    self._send_json(200, self.service.balances_payload())
+                elif path == "/api/water/my/settlement":
+                    self._send_json(200, self.service.my_settlement(actor))
+                elif path == "/api/water/bills":
+                    self._send_json(200, self.service.list_bills(actor))
+                elif (m := WATER_BILL_DETAIL_RE.match(path)):
+                    bill_no = unquote(m.group(1))
+                    self._send_json(200, self.service.get_bill(bill_no, actor))
+                elif path == "/api/water/adjustments":
+                    self._send_json(200, self.service.list_adjustments(actor))
+                elif (m := WATER_ADJUSTMENT_DETAIL_RE.match(path)):
+                    adj_no = unquote(m.group(1))
+                    self._send_json(
+                        200, self.service.get_adjustment(adj_no, actor))
+                elif path == "/api/water/payments":
+                    self._send_json(
+                        200,
+                        self.service.list_payments(actor, group_id=query.get("group_id")),
+                    )
+                elif (m := WATER_PAYMENT_DETAIL_RE.match(path)):
+                    payment_no = unquote(m.group(1))
+                    self._send_json(
+                        200, self.service.get_payment(payment_no, actor))
                 elif path == "/api/events":
                     self._send_json(
                         200, self.service.list_events(limit=query.get("limit", 200))
@@ -380,6 +430,51 @@ def make_handler(service: GardenService):
                     self._run_mutation(
                         body, actor, "POST /api/parts/recall",
                         lambda conn, payload: self.service.apply_recall_batch(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                # ------------------------------------------------ water settle
+                if path == "/api/water/scheme":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/water/scheme",
+                        lambda conn, payload: self.service.apply_water_scheme(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                if path == "/api/water/corrections":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/water/corrections",
+                        lambda conn, payload: self.service.apply_water_correction(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                if path == "/api/water/bills":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/water/bills",
+                        lambda conn, payload: self.service.apply_issue_bill(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                if path == "/api/water/payments":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/water/payments",
+                        lambda conn, payload: self.service.apply_register_payment(
                             conn, actor, body["request_no"].strip(), payload
                         ),
                     )

@@ -30,7 +30,7 @@ curl -s http://127.0.0.1:8000/api/health
 curl -s http://127.0.0.1:8000/api/actors      # 查看模拟身份和令牌
 ```
 
-另一个终端运行自带的场景演示（会在临时数据库里内嵌启动服务，自动跑完两个
+另一个终端运行自带的场景演示（会在临时数据库里内嵌启动服务，自动跑完
 必展场景并做断言）：
 
 ```bash
@@ -39,20 +39,27 @@ python3 demo.py
 python3 demo_network.py
 # 备件按批次领用、装换与召回场景（完工守卫、跨工单换件）：
 python3 demo_parts.py
+# 用水结算场景（启用计费表、出账、缴款、补正调整、预存冲抵、拒更正）：
+python3 demo_water.py
 # 或指向已运行的服务：
 python3 demo.py --base-url http://127.0.0.1:8000
+python3 demo_water.py --base-url http://127.0.0.1:8000
 ```
 
-自动化测试（42 个用例，含真实 HTTP、并发竞赛、重启恢复）：
+自动化测试（57 个用例，含真实 HTTP、并发竞赛、重启恢复）：
 
 ```bash
 python3 -m unittest discover -s tests -v
 # 只跑几何内核：
 python3 -m unittest tests.test_geom -v
+# 只跑地图同意/换界：
+python3 -m unittest tests.test_api -v
 # 只跑管网挂牌/复水：
 python3 -m unittest tests.test_network -v
 # 只跑备件批号领用/装换/召回：
 python3 -m unittest tests.test_parts -v
+# 只跑用水结算（14 例：核算/取整/补正调整/缴款冲抵/并发/重启）：
+python3 -m unittest tests.test_water -v
 ```
 
 ## 2. 模拟身份（本地模拟，非真实鉴权）
@@ -358,7 +365,261 @@ python3 -m unittest tests.test_parts -v
 沿用模拟身份与 `request_no` 请求号幂等回执，状态落 SQLite，**重启后能继续追踪
 和办理**（`tests/test_parts.py` 含真实并发竞赛与跨重启用例）。
 
-## 6. HTTP API 一览
+## 6. 用水结算：总表/分表、责任交接、月度出账、补正调整与缴款
+
+第四套规则解决题目中的结算闭环：园方按**总表**向供水方付费，再按绑定到
+既有用水点的**分表**向管理小组收费；抄表时刻不齐、月底收款后又收到补抄或
+交接更正时，系统用**版本化记录 + 不可变账单 + 签出差额调整单**保证
+"结账、收款、更正后查清各组欠费/预存"全部可核对、可重启续办。
+
+所有时间字段都是 **UTC 整秒 epoch 整数**（如 `1767225600` =
+`2026-01-01T00:00:00Z`），所有金额都是**整数分**，读数是**非负整数升**；
+核算全程用 `fractions.Fraction` 精确有理运算（`garden/water_settle.py`），
+没有浮点误差。
+
+### 6.1 一次启用一套计费表（仅一次）
+
+`POST /api/water/scheme`（admin）启用唯一一套计费表，必须**先登记固定管网**
+（`POST /api/network`），因为分表要绑定到 `network_nodes.kind='outlet'` 的
+既有用水点：
+
+- `start_at`：统一起算时刻，必须是 **UTC 月初 00:00:00 整秒**（校验
+  `day=1, h/m/s=0`），也是第一个可出账月；
+- `unit_price_fen`：全园单价，正整数分/升，总表与各分表同价；
+- `master_meter`：恰好一块总表 `{meter_id, initial_reading}`，起始累计读数
+  固定为起算时刻的 version=1 `initial` 记录；
+- `sub_meters[]`：一块或多块分表，各含 `meter_id`、`outlet_id`（必须是已
+  登记的普通/持续供水**用水点**，且**不同分表绑定不同用水点**）、
+  `initial_reading`、`initial_group_id`（必须是 `role='group'` 的种子身份
+  `team-a/team-b/team-c`）。
+
+表号 `meter_id` 全表唯一（总表与分表也不能重号）。重复启用（新请求号）返回
+`409 water_scheme_exists`；起始读数与初始责任之后**不可改**。
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/water/scheme \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" -d '{
+    "request_no": "water-scheme-202601",
+    "start_at": 1767225600,
+    "unit_price_fen": 1,
+    "master_meter": {"meter_id": "M-TOTAL", "initial_reading": 0},
+    "sub_meters": [
+      {"meter_id": "M-A", "outlet_id": "P-A", "initial_reading": 0, "initial_group_id": "team-a"},
+      {"meter_id": "M-B", "outlet_id": "P-B", "initial_reading": 0, "initial_group_id": "team-b"},
+      {"meter_id": "M-C", "outlet_id": "P-C", "initial_reading": 0, "initial_group_id": "team-c"}
+    ]
+  }'
+```
+
+`GET /api/water/scheme`（admin）返回方案、每块表的全部**当前有效读数槽**
+（`record_id/version/at/reading/kind`）与各分表当前有效交接，是更正时引用
+版本号的依据。
+
+### 6.2 抄表读数与责任交接：版本化、整份补正
+
+`POST /api/water/corrections`（admin）一次申报可同时携带：
+
+- `readings[]`：`{meter_id, at, reading, expected_version?}` —— 给某表某
+  时刻补录抄表；读数非负整数升，`at` 必须晚于起算时刻；
+- `handovers[]`：`{meter_id, at, group_id, expected_version?}` —— 仅分表；
+  表示从 `at` 起由 `group_id` 付费（初始责任取方案里的
+  `initial_group_id`）。
+
+版本规则（与备件安装的 `expected_record_id` 同一乐观并发思路）：
+
+- 每个 `(meter_id, at)` 槽位的第一条记录是 `version=1`（补录/补登）；
+- 更正**已有**记录必须引用当前版本：传 `expected_version`（或
+  `expected_record_id`）；版本不符 `409 expected_version_mismatch`（响应
+  给出实际版本/记录号），不引用则 `409 correction_reference_required`；
+- 更正追加 `version+1` 新行并 `supersedes` 旧行，旧版本永久保留；同一时刻
+  始终只有最高版本为有效读数/交接；
+- 同一申报内同一 `(meter_id, at)` 重复 → `400 duplicate_*_slot_in_request`；
+- 申报后完整序列必须满足：每块表累计读数沿时间**不下降**，否则
+  `409 reading_cumulative_decreases`。
+
+**整份受理或拒绝**：所有引用与形状校验通过后才开一个受理事件
+（`events.seq`）并插入全部新版本行；随后按申报后的完整状态做单调性检查，
+并对**每个已出账月份**重算合法性（见 6.4）。任何一步失败都随保存点回滚，
+不留任何记录；失败回执本身也按请求号落库，同号同内容重放原拒绝。
+
+```bash
+# 一次补正：补录 1 月月末读数 + 在月中交接 M-A 的责任给 team-b
+curl -X POST http://127.0.0.1:8000/api/water/corrections \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" -d '{
+    "request_no": "water-wc-001",
+    "readings": [
+      {"meter_id": "M-TOTAL", "at": 1769904000, "reading": 10000},
+      {"meter_id": "M-A", "at": 1768089600, "reading": 1000},
+      {"meter_id": "M-A", "at": 1769904000, "reading": 4000},
+      {"meter_id": "M-B", "at": 1769904000, "reading": 3000},
+      {"meter_id": "M-C", "at": 1769904000, "reading": 2000}
+    ],
+    "handovers": [
+      {"meter_id": "M-A", "at": 1768089600, "group_id": "team-b"}
+    ]
+  }'
+
+# 月底后更正 M-A 的月末读数：必须带上当前版本 expected_version=1
+curl -X POST http://127.0.0.1:8000/api/water/corrections \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" -d '{
+    "request_no": "water-wc-correct-a",
+    "readings": [
+      {"meter_id": "M-A", "at": 1769904000, "reading": 3000, "expected_version": 1}
+    ]
+  }'
+```
+
+### 6.3 月度核算规则（精确、可核对）
+
+`POST /api/water/bills`（admin）body 为 `{"request_no":..., "month":"YYYY-MM"}`。
+
+出账闸门：
+
+1. 月份不得早于起算月；
+2. **按 UTC 自然月顺序**：起算月之后的月份要求上一个月已有账单，否则
+   `409 bill_order_gap`（响应给出 `required_previous_month`）；
+3. 同一月重复出账 `409 bill_already_issued`（账单不可变，更正走调整单）；
+4. 月份必须是**已过去的完整 UTC 自然月**（月末边界 `period_end <= 当前
+   UTC 秒`），当月 `409 month_not_elapsed`；
+5. **每块表都要有读数覆盖整月**：有效读数序列最早时刻 `<= period_start`
+   且最晚时刻 `>= period_end`，否则 `409 month_reading_coverage_incomplete`
+   并列出该表当前最早/最晚读数时刻；不作读数范围外推算。
+
+核算：
+
+- 相邻读数间按**经过时长等比插值**累计升数：`R(t)=R_i+(R_{i+1}-R_i)·
+  (t-t_i)/(t_{i+1}-t_i)`，全部用 `Fraction`；
+- 月用量 = `R(period_end) − R(period_start)`；
+- 分表用量按交接时刻切成区间：区间 `[a,b)` 的责任小组取 `at <= a` 的最新
+  有效交接（无则初始小组）；交接时刻恰在月初时新组从月初承担，恰在月末
+  时只影响下月；
+- **余量归园方**：`U_garden = U_master − Σ 各分表全部归属用量`；
+- **任一时段 dominance 检查**：把总表与所有分表的读数时刻（月内部分）取
+  并集切出最细单元格；每个单元格内所有累计曲线都是线性的，因此逐格检查
+  `Σ 分表用量 <= 总表用量` 就等价于检查"任一时段"。任一单元格违反即
+  `409 sub_meter_exceeds_master_in_period`，`details` 给出时段、双方精确
+  用量与超出量——**即使全月相抵后还有余量也拒绝出账**。
+
+费用取整与分配（题目规定的最大余数法）：
+
+1. 各方（每个在该月承担用量的小组 + 园方）精确应计费用
+   `F_i = U_i × unit_price_fen`（有理数分）；
+2. 因为用量恰好 Partition 总表，`Σ F_i = 总表精确费用`；**总表费用向下
+   取整到分** `P = floor(Σ F_i)`，即分配的整数分总额；
+3. 各方先取 `base_i = floor(F_i)`；差额 `K = P − Σ base_i`（=
+   `floor(Σ 小数部分)`，`0 <= K < 方数`）按剩余小数部分（精确 `Fraction`）
+   **从大到小**每方最多补 1 分；
+4. 同余数按**小组编号字典序**优先，**园方排最后**（排序键
+   `(-remainder, (0, group_id) | (1, ""))`）；
+5. 最终 `amount_fen = base_i + bonus_i`，且 `Σ amount_fen == P`。
+
+账单 `GET /api/water/bills/WB-YYYY-MM`（admin 全量；相关小组返回只含
+`my_line` 与 `my_segments` 的受限视图）持久化：总表/各方精确用量与费用
+（`numerator/denominator`）、基础分、余数、补分标记、最终金额，以及
+`snapshot`——出账时**每块表采用的当前读数记录 `record_id/version`、每条
+交接的 `record_id/version`、每个归属分段与每个 dominance 单元格**。日后
+更正追加新版本不会改动原账单快照，因此账单可随时核对"当时用的是哪一版
+读数与交接"。
+
+### 6.4 出账后的补正与调整单（差额签出）
+
+补正批次成功写入新状态后，服务对**每个已出账月份**（保守起见重算全部
+账单月）按申报后完整状态重新执行 6.3 的合法性与分配：
+
+- 若任一月不能合法结算（覆盖缺失或时段超限），整份补正以
+  `409 correction_breaks_billed_month` 拒绝，`details` 带 `month` 与
+  底层 `reason_code`，本批所有写入回滚；
+- 对每个仍合法的月份，取各方重算整数金额与"原账单金额 + 该月历次调整
+  差额净额"比较；**差额非零的方**生成一条调整行，某月全部方都无变化则
+  不生成调整单（"无变化的金额无需记一笔"）；
+- 一张补正申报可对多个月份各生成一张调整单
+  `WA-YYYY-MM-<accept_seq>`（`water_adjustments` + `water_adjustment_lines`，
+  只记非零差额行：`previous_net_fen / recomputed_amount_fen / delta_fen`），
+  并保存重算后的完整快照（含新版本读数/交接引用）。
+
+调整单可分别查询：`GET /api/water/adjustments`（admin 全量；小组只返回
+含本组差额的行）与 `GET /api/water/adjustments/{adjustment_no}`（admin
+含完整 `recomputed` 快照；小组得到 `my_line` 受限视图）。原账单
+`WB-*`、历次调整 `WA-*`、收款回执 `PAY-*` 三类记录各自独立可查。
+
+### 6.5 小组缴款、欠费与预存余额
+
+`POST /api/water/payments`（admin）登记小组缴款：`{request_no,
+group_id, amount_fen}`，`amount_fen` 必须是正整数分且
+**不超过办理时该组欠费**，否则 `409 payment_exceeds_arrears`（响应带
+`balance_fen/arrears_fen/credit_fen/requested_fen`）。缴款回执
+`PAY-<accept_seq>` 记录办理前余额。
+
+每组余额（实时由不可变账单行 + 调整差额行 + 缴款行计算）：
+
+```
+balance_fen = Σ 账单 amount_fen（本组）
+            + Σ 调整 delta_fen（本组，可为负）
+            − Σ 缴款 amount_fen
+arrears_fen = max(balance, 0)   # 欠费
+credit_fen  = max(-balance, 0)  # 补正多收形成的预存
+```
+
+补正导致费用下调而此前已缴款时，`balance` 变负即**预存余额**，留在本组
+自动冲抵以后账单：下月账单计入 `charged` 后余额自然回升，只有仍为正的
+欠费部分才可登记新缴款（`tests/test_water.py` 的生命周期用例完整验证了
+"缴清 → 更正 −1000 → 预存 1000 → 次月账单 1600 → 自动冲抵后欠 600 →
+补缴 600 归零"）。
+
+查询：
+
+- `GET /api/water/balances`（admin）：全部种子小组的
+  `charged/adjustment_net/paid/balance/arrears/credit` 与园方余量累计；
+- `GET /api/water/payments[?group_id=]`、
+  `GET /api/water/payments/{payment_no}`（admin 可按组过滤；小组令牌强制
+  只返回本组，查他组回执 `403`）；
+- `GET /api/water/my/settlement`（group 令牌）：本组余额 + 本组全部账单
+  （含 `my_amount_fen`）、调整（含 `delta_fen`）、缴款回执的聚合视图。
+
+权限矩阵（用水部分）：
+
+| 操作 | admin 园方 | group 小组（本组） | applicant | 匿名 |
+|---|---:|---:|---:|---:|
+| 启用方案 / 补正申报 / 出账 / 登记缴款 `POST /api/water/*` | ✅ | 403 | 403 | 401 |
+| `GET /api/water/scheme`、`/balances` | ✅ | 403 | 403 | 401 |
+| `GET /api/water/bills`、`/bills/{no}` | 全量 | 仅含本组的账单/`my_line` | 403 | 401 |
+| `GET /api/water/adjustments`、`/adjustments/{no}` | 全量+快照 | 仅本组差额行 | 403 | 401 |
+| `GET /api/water/payments`、`/payments/{no}` | 全部 | 仅本组回执 | 403 | 401 |
+| `GET /api/water/my/settlement` | 403 | ✅ 本组聚合 | 403 | 401 |
+
+### 6.6 并发、幂等与重启
+
+出账、补正、缴款与地图/管网/备件共用同一套串行机制：进程内可重入写锁 +
+每个写请求一个 `BEGIN IMMEDIATE` 事务，"校验→写入→回执"完整串行，因此
+并发的出账/补正/缴款对应某个完整受理顺序（`events.seq`，事件类型
+`water.scheme_enable / water.correction_batch / water.bill_issue /
+water.payment`）。测试覆盖：8 笔 150 分并发缴款对 1000 分欠费恰好 6 笔
+成功、2 笔 `payment_exceeds_arrears`，最终已缴 900、欠 100；同一月 3 个
+并发出账只有 1 张 `201`、其余 `bill_already_issued`；两个并发补正批次
+都生效。
+
+请求号规则与既有功能完全一致（同号同身份同内容重放原回执，响应头
+`X-Idempotent-Replay: true`，**被拒绝的业务回执也会重放**；同号不同
+内容 `409 request_no_payload_mismatch`；同号另一身份 `403`）。所有用水
+表都在同一个 SQLite 文件中，重启进程指向同一 `GARDEN_DB` 后方案、版本
+记录、账单、调整、缴款与回执全部恢复并可继续办理
+（`WaterRestartTestCase` 与 `demo_water.py --base-url` 均可验证）。
+
+### 6.7 端到端演示与测试
+
+- `python3 demo_water.py`：内嵌临时真实 HTTP 服务，打印 10 步剧情并做
+  断言（启用→1 月出账与取整→缴款→超额拦截→版本化更正→调整单→预存
+  冲抵 2 月→非法更正整份拒绝+拒绝回执重放→小组隔离→余数内核），退出码
+  非 0 即不变量被破坏；也可 `--base-url http://127.0.0.1:8000` 指向
+  `./run.sh` 启动的服务。
+- `python3 -m unittest tests.test_water -v`：14 个真实 HTTP 端到端用例，
+  含方案校验、覆盖/顺序/已过月闸门、交接分摊、最大余数与同余排序
+  （四方案同余 1/2 分、K=2 时恰好甲/乙补分、园方最后）、月度有余量但
+  时段超限拒绝、版本引用/整批原子性/重放、更正调整与信用冲抵全链路、
+  破坏已出账月份的整批拒绝、交接更正转移责任、小组权限、三类并发竞赛
+  与跨重启续办。
+
+## 7. HTTP API 一览
 
 所有响应为 JSON；错误体形如
 `{"error":{"code":"...","message":"...","details":{...}}}`。
@@ -395,6 +656,17 @@ python3 -m unittest tests.test_parts -v
 | `POST /api/parts/return` | admin | 确认工单退回未安装余料（整批成败） |
 | `POST /api/parts/recall` | admin | 按批号发布召回 |
 | `POST /api/orders/{code}/parts/install` | 工单申请人本人 | 登记一批安装/换件（含预期记录号，空位写 null） |
+| `POST /api/water/scheme` | admin | 一次启用一套计费表（总表+绑定既有用水点的分表、起算月初时刻、起始读数、初始小组、单价） |
+| `GET /api/water/scheme` | admin | 方案、各表当前读数/交接版本记录 |
+| `POST /api/water/corrections` | admin | 一次整份补正多表读数与分表交接（版本引用，整份受理/拒绝，已出账月重算签调整） |
+| `POST /api/water/bills` | admin | 按 `month=YYYY-MM` 顺序为已过去月份出账 |
+| `GET /api/water/bills` | admin/小组 | 账单列表（小组仅本组） |
+| `GET /api/water/bills/{bill_no}` | admin/小组 | 账单详情与读数/交接版本快照（小组为 `my_line` 受限视图） |
+| `GET /api/water/adjustments` / `/{adjustment_no}` | admin/小组 | 历次调整单与重算快照（小组仅本组差额） |
+| `POST /api/water/payments` | admin | 登记小组缴款（正整数分且不超过办理时欠费） |
+| `GET /api/water/payments` / `/{payment_no}` | admin/小组 | 收款回执（小组仅本组，可 `?group_id=` 供 admin 过滤） |
+| `GET /api/water/balances` | admin | 各组欠费/预存与园方余量累计 |
+| `GET /api/water/my/settlement` | group | 本组账单+调整+缴款+余额聚合视图 |
 | `GET /api/events?limit=N` | 登录 | 全局受理台账（`seq` 倒序） |
 
 写请求体均需含 `request_no`。示例：
@@ -498,7 +770,7 @@ curl -s http://127.0.0.1:8000/api/parts/batches/LOT-2026-A \
   -H "Authorization: Bearer tok-admin-0001"
 ```
 
-## 7. 必展场景在哪里被验证
+## 8. 必展场景在哪里被验证
 
 - **同意跨越换界后仍部分有效（且转回不复活、重新签字补齐）**：
   `tests/test_api.py::ApiTestCase.test_partial_consent_survives_boundary_change_and_return`
@@ -537,38 +809,53 @@ curl -s http://127.0.0.1:8000/api/parts/batches/LOT-2026-A \
   **已完工工单召回件由覆盖同管段的另一张工单换件**、召回对安装的真实并发竞赛
   （4 轮屏障，只有两种线性化结局）、发料对完工的并发竞赛，以及跨重启的台账、
   待换清单与请求号幂等。
+- **用水结算全闭环**：`tests/test_water.py`（14 例）与 `demo_water.py`。覆盖：
+  方案启用校验（先管网、UTC 月初时刻、单价正整数、用水点存在且不重复绑定、
+  小组身份、表号唯一、每库一套）；覆盖/顺序/重复/已过月闸门；相邻读数等比插值与
+  交接分段归属（含交接时刻恰在分段点的整数断言）；最大余数分配与同余字典序、
+  园方最后（四方案同余 1/2 分的精确断言）；**全月有余量但某时段分表超总表仍拒
+  出账**；读数/交接版本引用、错版本/无引用/申报内重复/累计下降与整批原子回滚、
+  同号重放；出账后更正生成带符号调整单且原账单冻结在旧版本快照；更正使已出账月
+  不可结算时整份拒绝且拒绝回执可重放；交接更正转移责任并签调整；缴款上限守卫与
+  更正多收→预存→次月账单自动冲抵→补缴净额；小组令牌只查本组、写操作 admin-only、
+  applicant/匿名 403/401；8 笔并发缴款对欠费的线性化（恰 6 笔成功）、同月并发
+  出账唯一赢家、并发补正双生效；以及跨重启的方案/账单/余额/版本引用/回执续办。
 
-## 8. 目录结构
+## 9. 目录结构
 
 ```
 garden_irrigation/
 ├── run.sh                  # 本地启动脚本
 ├── demo.py                 # 分区同意/开工换界端到端演示
-├── demo_network.py         # 停水挂牌/分批复水/延迟回报端到端演示
+├── demo_network.py        # 停水挂牌/分批复水/延迟回报端到端演示
 ├── demo_parts.py           # 备件批号领用/装换/召回/完工守卫端到端演示
+├── demo_water.py           # 用水结算：出账/缴款/补正调整/预存冲抵端到端演示
 ├── README.md
 ├── data/                   # 默认 SQLite 数据目录（运行后生成 garden.db）
 ├── garden/
 │   ├── geom.py             # 整数半开矩形 + 坐标压缩网格/集合运算/分区校验/换界差异
 │   ├── network.py          # 管网图引擎：有水 BFS、可能阀位世界枚举、挂牌断水判定
-│   ├── db.py               # SQLite schema（含管网/挂牌/备件批号/台账/安装记录表）
+│   ├── water_settle.py     # 用水核算内核：UTC 月界、Fraction 等比插值、最大余数分配
+│   ├── db.py               # SQLite schema（含管网/备件/用水方案/版本记录/账单/调整/缴款表）
 │   ├── coverage.py         # 同意有效性与缺面积/负责小组分析
-│   ├── service_core.py     # ApiError、规范化哈希、串行事务、请求回执幂等
+│   ├── service_core.py     # ApiError、规范化哈希、串行事务、请求回执幂等、健康计数
 │   ├── service_map.py      # 地图读取、整份更新、阻断检查、失效记账
 │   ├── service_network.py  # 管网登记、关阀批次、回报、挂牌、复水择优
 │   ├── service_orders.py   # 工单提交/签字/开工（验牌）/完工（备件守卫+解牌）、详情
-│   ├── service_parts.py    # 品类/批号到货、发退料、安装换件、召回、批号全景查询
-│   ├── service.py          # GardenService 组合门面
+│   ├── service_parts.py   # 品类/批号到货、发退料、安装换件、召回、批号全景查询
+│   ├── service_water.py   # 计费方案、版本化读数/交接、月度核算出账、补正调整、缴款与小组视图
+│   ├── service.py           # GardenService 组合门面
 │   ├── httpapi.py          # stdlib HTTP 路由、鉴权、create_server/main
 │   └── __main__.py         # python -m garden
 └── tests/
-    ├── test_geom.py        # 几何内核单测
-    ├── test_api.py         # 地图/工单 HTTP 端到端 + 并发 + 重启（16 例）
+    ├── test_geom.py        # 几何内核单测（8 例）
+    ├── test_api.py         # 地图/工单 HTTP 端到端 + 并发 + 重启（8 个用例，含多轮场景）
     ├── test_network.py     # 管网挂牌/复水/回报/并发/重启（13 例）
-    └── test_parts.py       # 备件批号领用/装换/召回/并发/重启（14 例）
+    ├── test_parts.py       # 备件批号领用/装换/召回/并发/重启（14 例）
+    └── test_water.py       # 用水结算核算/补正调整/缴款冲抵/权限/并发/重启（14 例）
 ```
 
-## 9. 运行配置与说明
+## 10. 运行配置与说明
 
 - 环境变量：`GARDEN_HOST`（默认 `127.0.0.1`，仅本机；如需局域网访问可设
   `0.0.0.0`，但本项目的令牌是模拟身份，请勿暴露到公网）、`GARDEN_PORT`
