@@ -153,6 +153,80 @@ CREATE TABLE IF NOT EXISTS request_receipts (
     accept_seq   INTEGER,
     created_at   TEXT NOT NULL
 );
+
+-- --------------------------------------------------------------- pipe network
+-- One fixed network per database; row 1 exists only after admin registration.
+CREATE TABLE IF NOT EXISTS network_meta (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    request_no  TEXT NOT NULL,
+    accept_seq  INTEGER NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS network_nodes (
+    node_id     TEXT PRIMARY KEY,
+    idx         INTEGER NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('source','outlet','junction')),
+    critical    INTEGER NOT NULL DEFAULT 0,   -- 1 for must-keep-wet outlets
+    weight      INTEGER                      -- positive weight for normal outlets
+);
+
+CREATE TABLE IF NOT EXISTS network_pipes (
+    pipe_id     INTEGER PRIMARY KEY,
+    idx         INTEGER NOT NULL,
+    node_a      TEXT NOT NULL,
+    node_b      TEXT NOT NULL,
+    valve_id    TEXT UNIQUE                   -- NULL: valveless, always connected
+);
+CREATE INDEX IF NOT EXISTS idx_pipes_node_a ON network_pipes(node_a);
+CREATE INDEX IF NOT EXISTS idx_pipes_node_b ON network_pipes(node_b);
+
+CREATE TABLE IF NOT EXISTS network_valves (
+    valve_id        TEXT PRIMARY KEY,
+    idx             INTEGER NOT NULL,
+    pipe_id         INTEGER NOT NULL REFERENCES network_pipes(pipe_id),
+    confirmed_state TEXT NOT NULL CHECK (confirmed_state IN ('open','closed'))
+);
+
+-- Pending/settled field commands.  One row per 指令号; the valve may change
+-- position only via a settled command reporting the target position.
+CREATE TABLE IF NOT EXISTS valve_commands (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    valve_id        TEXT NOT NULL,
+    action          TEXT NOT NULL CHECK (action IN ('close','open')),
+    status          TEXT NOT NULL CHECK (status IN ('pending','done','no_action')),
+    request_no      TEXT NOT NULL,
+    accept_seq      INTEGER NOT NULL,
+    created_at      TEXT NOT NULL,
+    settled_at      TEXT,
+    settled_accept_seq INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_commands_valve ON valve_commands(valve_id);
+CREATE INDEX IF NOT EXISTS idx_commands_status ON valve_commands(status);
+
+-- Valveless pipes a work order needs taken out of service for repair.
+CREATE TABLE IF NOT EXISTS order_pipes (
+    order_code TEXT NOT NULL REFERENCES orders(code),
+    pipe_id    INTEGER NOT NULL REFERENCES network_pipes(pipe_id),
+    PRIMARY KEY (order_code, pipe_id)
+);
+
+-- 停水挂牌.  Released (released_at IS NOT NULL) only by the order's completion.
+-- Two orders repairing the same pipe each hold their own lockout row.
+CREATE TABLE IF NOT EXISTS lockouts (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_code           TEXT NOT NULL REFERENCES orders(code),
+    pipe_id              INTEGER NOT NULL REFERENCES network_pipes(pipe_id),
+    request_no           TEXT NOT NULL,
+    accept_seq           INTEGER NOT NULL,
+    created_at           TEXT NOT NULL,
+    released_at          TEXT,
+    released_accept_seq  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_lockouts_order ON lockouts(order_code);
+-- At most one ACTIVE lockout per order/pipe; re-tagging replays the original.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_lockout_active_pair
+    ON lockouts(order_code, pipe_id) WHERE released_at IS NULL;
 """
 
 # Fixed garden: 120000 mm x 80000 mm = 120 m x 80 m.  Coordinates are large

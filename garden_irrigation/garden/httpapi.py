@@ -27,6 +27,8 @@ ORDER_CONSENT_RE = re.compile(r"^/api/orders/([^/]+)/consents$")
 ORDER_START_RE = re.compile(r"^/api/orders/([^/]+)/start$")
 ORDER_COMPLETE_RE = re.compile(r"^/api/orders/([^/]+)/complete$")
 VERSION_DETAIL_RE = re.compile(r"^/api/map/versions/(\d+)$")
+COMMAND_DETAIL_RE = re.compile(r"^/api/network/commands/(\d+)$")
+COMMAND_REPORT_RE = re.compile(r"^/api/network/commands/(\d+)/report$")
 
 MAX_BODY_BYTES = 20 * 1024 * 1024
 
@@ -162,6 +164,12 @@ def make_handler(service: GardenService):
                             "POST /api/orders/{code}/consents (group)",
                             "POST /api/orders/{code}/start (owner applicant)",
                             "POST /api/orders/{code}/complete (owner applicant)",
+                            "POST /api/network (admin, once)",
+                            "GET /api/network", "GET /api/network/commands",
+                            "POST /api/network/valves/close-batch (admin)",
+                            "POST /api/network/commands/{id}/report (admin)",
+                            "POST /api/network/lockouts (admin)",
+                            "POST /api/network/valves/reopen-batch (admin)",
                             "GET /api/events",
                         ],
                     })
@@ -178,6 +186,15 @@ def make_handler(service: GardenService):
                     self._send_json(200, self.service.list_map_versions())
                 elif (m := VERSION_DETAIL_RE.match(path)):
                     self._send_json(200, self.service.map_payload(int(m.group(1))))
+                elif path == "/api/network":
+                    self._send_json(200, self.service.network_payload())
+                elif path == "/api/network/commands":
+                    self._send_json(200, self.service.commands_payload())
+                elif (m := COMMAND_DETAIL_RE.match(path)):
+                    self._send_json(
+                        200,
+                        {"command": self.service.get_command(int(m.group(1)))},
+                    )
                 elif path == "/api/orders":
                     self._send_json(
                         200,
@@ -215,6 +232,65 @@ def make_handler(service: GardenService):
                         body, actor, "POST /api/map/updates",
                         lambda conn, payload: self.service.apply_map_update(
                             conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                if path == "/api/network":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/network",
+                        lambda conn, payload: self.service.apply_register_network(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                if path == "/api/network/valves/close-batch":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/network/valves/close-batch",
+                        lambda conn, payload: self.service.apply_close_batch(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                if path == "/api/network/valves/reopen-batch":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/network/valves/reopen-batch",
+                        lambda conn, payload: self.service.apply_reopen_batch(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                if path == "/api/network/lockouts":
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor, "POST /api/network/lockouts",
+                        lambda conn, payload: self.service.apply_tag_lockout(
+                            conn, actor, body["request_no"].strip(), payload
+                        ),
+                    )
+                    return
+
+                m = COMMAND_REPORT_RE.match(path)
+                if m:
+                    command_id = int(m.group(1))
+                    actor = self._resolve_actor()
+                    self._require_role(actor, "admin")
+                    self._run_mutation(
+                        body, actor,
+                        f"POST /api/network/commands/{{id}}/report:{command_id}",
+                        lambda conn, payload: self.service.apply_command_report(
+                            conn, actor, body["request_no"].strip(),
+                            {**payload, "command_id": command_id},
                         ),
                     )
                     return

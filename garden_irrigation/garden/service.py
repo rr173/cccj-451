@@ -1,9 +1,10 @@
-"""Concrete service combining map and order operations."""
+"""Concrete service combining map, order and pipe-network operations."""
 
 from .service_core import GardenServiceCore
 from .service_map import MapMixin
+from .service_network import NetworkMixin
 from .service_orders import OrderMixin
 
 
-class GardenService(MapMixin, OrderMixin, GardenServiceCore):
+class GardenService(NetworkMixin, MapMixin, OrderMixin, GardenServiceCore):
     """One service instance per HTTP process; holds the write serialization lock."""

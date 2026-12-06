@@ -266,6 +266,18 @@ class GardenServiceCore:
             version_count = conn.execute(
                 "SELECT COUNT(*) AS n FROM map_versions"
             ).fetchone()["n"]
+            network_registered = conn.execute(
+                "SELECT 1 AS n FROM network_meta WHERE id = 1"
+            ).fetchone() is not None
+            valve_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM network_valves"
+            ).fetchone()["n"]
+            pending_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM valve_commands WHERE status = 'pending'"
+            ).fetchone()["n"]
+            active_lockout_count = conn.execute(
+                "SELECT COUNT(*) AS n FROM lockouts WHERE released_at IS NULL"
+            ).fetchone()["n"]
         return {
             "ok": True,
             "service": "garden-irrigation",
@@ -273,5 +285,9 @@ class GardenServiceCore:
             "db": self.db_path,
             "orders": order_count,
             "map_versions": version_count,
+            "network_registered": network_registered,
+            "valves": valve_count,
+            "pending_commands": pending_count,
+            "active_lockouts": active_lockout_count,
             "time": utc_now_iso(),
         }

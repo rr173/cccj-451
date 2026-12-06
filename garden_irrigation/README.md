@@ -1,9 +1,12 @@
 # 共耕园灌溉维修协同后端（Python + SQLite，本地可运行）
 
 灌溉维修临时穿过由不同小组照管的地块时，园方需要：工人到场即可开工，并清楚
-还有哪些小组尚未同意；地块刚调整过也要保留仍然有效的同意。本项目用一个
-**仅依赖 Python 标准库（`http.server` + `sqlite3`）** 的 HTTP 后端实现这套
-规则，所有几何计算都是整数毫米的精确运算，不按毫米面积铺开。
+还有哪些小组尚未同意；地块刚调整过也要保留仍然有效的同意。在此之外，几段
+灌溉管路同时维修、几张工单共用同一处停水隔离时，园方还要能**停水挂牌**并
+**分批复水**：一张工单完工后尽早给可恢复的用水点复水，同时保证仍在维修的
+管段持续断水、持续供水点不中断。本项目用一个**仅依赖 Python 标准库
+（`http.server` + `sqlite3`）** 的 HTTP 后端实现这两套规则，所有几何计算都是
+整数毫米的精确运算，不按毫米面积铺开。
 
 ## 1. 快速开始
 
@@ -32,16 +35,20 @@ curl -s http://127.0.0.1:8000/api/actors      # 查看模拟身份和令牌
 
 ```bash
 python3 demo.py
+# 停水挂牌与分批复水场景（共享隔离、现场回报延迟）：
+python3 demo_network.py
 # 或指向已运行的服务：
 python3 demo.py --base-url http://127.0.0.1:8000
 ```
 
-自动化测试（16 个用例，含真实 HTTP、并发竞赛、重启恢复）：
+自动化测试（29 个用例，含真实 HTTP、并发竞赛、重启恢复）：
 
 ```bash
 python3 -m unittest discover -s tests -v
 # 只跑几何内核：
 python3 -m unittest tests.test_geom -v
+# 只跑管网挂牌/复水：
+python3 -m unittest tests.test_network -v
 ```
 
 ## 2. 模拟身份（本地模拟，非真实鉴权）
@@ -166,7 +173,94 @@ python3 -m unittest tests.test_geom -v
 `tests/test_api.py::test_state_survives_process_restart` 用两个服务器实例
 复用同一数据库文件验证了这一点。
 
-## 4. HTTP API 一览
+## 4. 固定管网、停水挂牌与分批复水
+
+第二套规则围绕一套**固定管网**展开（`garden/network.py` 图引擎 +
+`garden/service_network.py` 服务）。园方先登记一次，之后现场阀位的唯一变化
+来源就是已签发指令的回报。
+
+### 4.1 管网模型与有水判定
+
+- 管网是节点间的**无向图**：管段双向；每只管段要么带**一只阀**（一只阀只
+  控制一段管，全系统最多 **14 只阀**），要么是**无阀管段**（始终连通）。
+- 节点分三类：供水源 `source`、用水点 `outlet`、普通节点 `junction`。
+- 用水点又分两种：`critical: true` 的**持续供水点**（不设权重），其余普通
+  用水点各带一个**正整数复水权重** `weight`。
+- 登记时给出每只阀**已确认的开关位置**；从任一水源沿当前连通管段能到达的
+  节点算**有水**。登记会校验：结构连通、普通用水点权重为正整数、且初始阀位
+  已满足全部持续供水要求（否则 `400 initial_supply_violated`）。
+- 无阀管段才能登记为工单的**停水检修管段**；带阀管段被引用直接
+  `400 pipe_has_valve`。
+
+### 4.2 关阀指令批次与现场回报
+
+- 园方一次可在 `POST /api/network/valves/close-batch` 签发多条关阀指令。
+  只有**当前确认开启且没有未决指令**的阀可关；同一阀一次只能有一条未决指令
+  （违反分别报 `409 valve_not_open` / `409 valve_has_pending_command`）。
+- 整批以任意顺序执行、任意部分成功，仍须维持持续供水：由于关阀只会缩小可达
+  范围，服务用“本批全部到位”这一最干情形做一次判定，持续供水点会断水即整批
+  拒绝（`409 continuous_supply_violated`），不产生任何指令。
+- 现场按**指令号** `POST /api/network/commands/{id}/report` 回报：
+  - `result=done`：已到目标位，阀的确认位置翻转（关阀指令→`closed`，开阀→`open`）；
+  - `result=no_action`：未动作，确认位置保持原位；
+  - 回报前阀可能仍在原位、也可能已到目标位，不同阀的结果独立；
+  - 迟到回报只能结算自己的指令；对已结算指令的**冲突回报**报
+    `409 command_result_conflict`，**重复同一回报**（新请求号）取回原结果
+    （响应 `repeat: true`）。现场状态变化仅来自这些指令。
+
+### 4.3 “全部可能阀位”的世界模型与挂牌
+
+- 在任意时刻，已确认阀位是固定的；每只带未决指令的阀则可能仍在原位、也可能
+  已到目标位。`network.possible_worlds` 据此枚举当前**仍可能发生的全部阀位
+  世界**（不同阀独立，故为 2^未决数 个世界，无未决时只有一个世界）。
+- 工单挂牌 `POST /api/network/lockouts` 的条件：在**全部可能世界**里，该工单
+  每条检修管段的**两端都与水源断开**。任一世界里有一端仍有水即
+  `409 lockout_not_achievable`，并在 `details` 给出肇事世界与湿端点。
+- 须停水的工单仍由申请人按原规则开工（同意齐备等不变），且**开工时必须已经
+  挂牌**，否则 `409 lockout_not_tagged`。挂牌从受理起就约束复水；只有申请人
+  **完工**才解除该工单自己的挂牌（`lockout.release` 事件）。两张工单即使检修
+  同一段，也各自挂牌、各自解除（`lockouts` 表按工单+管段独立成行，部分唯一
+  索引保证同工单同管段同时只有一个有效挂牌）。
+
+### 4.4 分批复水的择优算法
+
+`POST /api/network/valves/reopen-batch` 由服务自动选一批开阀（允许空批）。
+
+- 候选阀 = **已确认关闭且自身没有未决指令**的阀（最多 14 只，枚举 2^候选数
+  个选项，最坏约 0.8 秒）。
+- 对每个候选子集，在每个可能世界（含**其他未决动作的任何结果**）下校验：
+  - 本批**只打开一部分**（任意真子集，含一只不开）以及**整批全开**时，所有
+    挂牌未完工检修管段的两端都仍与水源断开；
+  - 持续供水在所有这些配置下都成立（最干的零开阀情形已给出下界）。
+- 在全部安全选项中，按“**整批全成功、其他未决结果仍未知时能保证有水的普通
+  用水点总权重**”择优；保证有水 = 该用水点在整批全开的每个世界里都湿（取
+  交集）。同权重选**阀最少**，再选阀编号**字典序最小**的一组。
+- 响应给出选中的阀、签发的开阀指令（沿用同一回报规则）以及保证有水的普通
+  用水点与总权重；空批返回 200、非空批返回 201。
+
+### 4.5 查询与持久化
+
+- `GET /api/network`：节点/管段/阀、各阀确认位置与未决指令、当前湿节点集合与
+  持续供水是否成立；`GET /api/network/commands`（及 `/commands/{id}`）查指令；
+  工单详情 `GET /api/orders/{code}` 新增 `repair_pipes`、`lockouts` 与汇总
+  `lockout`（`required / active_count / all_tagged`）。
+- 管网、阀位、指令、挂牌、事件台账与请求回执全部落 SQLite，进程重启后继续
+  办理；签发、回报、挂牌、开工、完工并发时经同一把写锁 + `BEGIN IMMEDIATE`
+  事务按一个完整受理顺序（`events.seq`）生效，请求号幂等规则与既有功能一致。
+
+### 4.6 必展场景与测试对应
+
+- **共享隔离下的部分复水 + 现场回报延迟**：`demo_network.py` 与
+  `tests/test_network.py::test_shared_isolation_partial_reopen_and_delayed_reports`。
+  演示管网两支路共用同一水源侧隔离，每支路“上游阀 → 普通用水点 → 下游隔离阀
+  → 无阀检修管 → 末端用水点”；两单各自挂牌后，复水只选上游阀恢复普通用水点
+  （权重 30），下游隔离阀始终不选；开阀指令未决期间再办复水只得空批，迟到的
+  “未动作/已到位”独立结算后用水点按实际阀位恢复。
+- 其余覆盖：登记校验与初始供水、关阀批次持续供水拦截、未决不确定性下拒挂牌、
+  回报冲突/重复/迟到、开工验牌与完工解牌、权重→阀数→字典序择优、并发回报线性
+  化、请求号幂等与重启持久化（共 13 个管网用例）。
+
+## 5. HTTP API 一览
 
 所有响应为 JSON；错误体形如
 `{"error":{"code":"...","message":"...","details":{...}}}`。
@@ -185,8 +279,15 @@ python3 -m unittest tests.test_geom -v
 | `POST /api/orders` | applicant | 提交工单 |
 | `GET /api/orders/{code}` | 登录 | 工单完整详情（范围/覆盖/签字/审计/时间线/快照） |
 | `POST /api/orders/{code}/consents` | group | 本小组签字（body 可带 `note`） |
-| `POST /api/orders/{code}/start` | 工单申请人本人 | 确认开工 |
-| `POST /api/orders/{code}/complete` | 工单申请人本人 | 完工 |
+| `POST /api/orders/{code}/start` | 工单申请人本人 | 确认开工（停水工单须已挂牌） |
+| `POST /api/orders/{code}/complete` | 工单申请人本人 | 完工（解除本工单挂牌） |
+| `POST /api/network` | admin | 登记固定管网（仅一次） |
+| `GET /api/network` | 登录 | 管网、确认阀位、未决指令、当前湿节点 |
+| `GET /api/network/commands` / `GET /api/network/commands/{id}` | 登录 | 指令台账/单条指令 |
+| `POST /api/network/valves/close-batch` | admin | 一次签发多条关阀指令 |
+| `POST /api/network/commands/{id}/report` | admin | 现场回报 `done` / `no_action` |
+| `POST /api/network/lockouts` | admin | 工单停水挂牌（全部可能阀位下断水） |
+| `POST /api/network/valves/reopen-batch` | admin | 服务择优办理一批开阀复水（允许空批） |
 | `GET /api/events?limit=N` | 登录 | 全局受理台账（`seq` 倒序） |
 
 写请求体均需含 `request_no`。示例：
@@ -217,9 +318,38 @@ curl -X POST http://127.0.0.1:8000/api/orders/WO-IRR-001/consents \
 curl -X POST http://127.0.0.1:8000/api/orders/WO-IRR-001/start \
   -H "Authorization: Bearer tok-wang-0005" -H "Content-Type: application/json" \
   -d '{"request_no": "start-0001"}'
+
+# 园方登记固定管网（一次）：水源、持续供水点、普通用水点与阀位
+curl -X POST http://127.0.0.1:8000/api/network \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" -d '{
+    "request_no": "net-0001",
+    "nodes": [
+      {"node_id": "S",  "kind": "source"},
+      {"node_id": "C1", "kind": "outlet", "critical": true},
+      {"node_id": "P1", "kind": "outlet", "weight": 10}
+    ],
+    "pipes": [
+      {"a": "S", "b": "C1"},
+      {"a": "S", "b": "P1", "valve_id": "V1", "state": "open"}
+    ]
+  }'
+
+# 一次签发多条关阀指令；按指令号回报；挂牌；服务择优复水
+curl -X POST http://127.0.0.1:8000/api/network/valves/close-batch \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" \
+  -d '{"request_no": "close-0001", "valve_ids": ["V1"]}'
+curl -X POST http://127.0.0.1:8000/api/network/commands/1/report \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" \
+  -d '{"request_no": "report-0001", "result": "done"}'
+curl -X POST http://127.0.0.1:8000/api/network/lockouts \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" \
+  -d '{"request_no": "tag-0001", "order_code": "WO-IRR-001"}'
+curl -X POST http://127.0.0.1:8000/api/network/valves/reopen-batch \
+  -H "Authorization: Bearer tok-admin-0001" -H "Content-Type: application/json" \
+  -d '{"request_no": "reopen-0001"}'
 ```
 
-## 5. 必展场景在哪里被验证
+## 6. 必展场景在哪里被验证
 
 - **同意跨越换界后仍部分有效（且转回不复活、重新签字补齐）**：
   `tests/test_api.py::ApiTestCase.test_partial_consent_survives_boundary_change_and_return`
@@ -244,31 +374,42 @@ curl -X POST http://127.0.0.1:8000/api/orders/WO-IRR-001/start \
     顺序（多次运行可观察到两种分支）。
 - 其余覆盖：几何内核 8 例（含边缘接触、并集、集合差、分区校验、尺度无关）、
   幂等/冒用/换内容、编号冲突、角色与本人权限、分区非法输入、重启持久化。
+- **共享隔离下的部分复水与现场回报延迟**：
+  `tests/test_network.py::test_shared_isolation_partial_reopen_and_delayed_reports`
+  与 `demo_network.py`。两张工单共用同一处水源隔离、各自挂牌；复水批次只选
+  上游阀恢复普通用水点（保证权重 30），下游隔离阀在挂牌期间绝不被选；开阀
+  指令未决时再办复水只得空批，迟到的 `no_action/done` 独立结算，湿节点按实际
+  阀位变化，完工只解除本工单挂牌。另有 12 个管网用例覆盖登记校验、持续供水
+  拦截、未决不确定性拒挂牌、回报冲突/重复、择优规则、并发回报与重启持久化。
 
-## 6. 目录结构
+## 7. 目录结构
 
 ```
 garden_irrigation/
 ├── run.sh                  # 本地启动脚本
-├── demo.py                 # 端到端场景演示（内嵌服务或 --base-url）
+├── demo.py                 # 分区同意/开工换界端到端演示
+├── demo_network.py         # 停水挂牌/分批复水/延迟回报端到端演示
 ├── README.md
 ├── data/                   # 默认 SQLite 数据目录（运行后生成 garden.db）
 ├── garden/
 │   ├── geom.py             # 整数半开矩形 + 坐标压缩网格/集合运算/分区校验/换界差异
-│   ├── db.py               # SQLite schema、连接、种子身份与初始地图
+│   ├── network.py          # 管网图引擎：有水 BFS、可能阀位世界枚举、挂牌断水判定
+│   ├── db.py               # SQLite schema（含管网/阀/指令/挂牌表）、连接、种子
 │   ├── coverage.py         # 同意有效性与缺面积/负责小组分析
 │   ├── service_core.py     # ApiError、规范化哈希、串行事务、请求回执幂等
 │   ├── service_map.py      # 地图读取、整份更新、阻断检查、失效记账
-│   ├── service_orders.py   # 工单提交/签字/开工/完工、详情与开工快照
+│   ├── service_network.py  # 管网登记、关阀批次、回报、挂牌、复水择优
+│   ├── service_orders.py   # 工单提交/签字/开工（验牌）/完工（解牌）、详情
 │   ├── service.py          # GardenService 组合门面
 │   ├── httpapi.py          # stdlib HTTP 路由、鉴权、create_server/main
 │   └── __main__.py         # python -m garden
 └── tests/
     ├── test_geom.py        # 几何内核单测
-    └── test_api.py         # HTTP 端到端 + 并发 + 重启测试（16 例总计）
+    ├── test_api.py         # 地图/工单 HTTP 端到端 + 并发 + 重启（16 例）
+    └── test_network.py     # 管网挂牌/复水/回报/并发/重启（13 例）
 ```
 
-## 7. 运行配置与说明
+## 8. 运行配置与说明
 
 - 环境变量：`GARDEN_HOST`（默认 `127.0.0.1`，仅本机；如需局域网访问可设
   `0.0.0.0`，但本项目的令牌是模拟身份，请勿暴露到公网）、`GARDEN_PORT`

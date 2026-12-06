@@ -121,6 +121,39 @@ class OrderMixin:
             except json.JSONDecodeError:  # pragma: no cover
                 snapshot = None
 
+        repair_pipes: list[dict[str, Any]] = []
+        lockouts: list[dict[str, Any]] = []
+        if conn.execute("SELECT 1 FROM network_meta WHERE id = 1").fetchone():
+            pipe_rows = conn.execute(
+                """
+                SELECT op.pipe_id, p.node_a, p.node_b, p.valve_id
+                  FROM order_pipes op
+                  JOIN network_pipes p ON p.pipe_id = op.pipe_id
+                 WHERE op.order_code = ? ORDER BY op.pipe_id
+                """,
+                (code,),
+            ).fetchall()
+            repair_pipes = [
+                {"pipe_id": r["pipe_id"], "a": r["node_a"], "b": r["node_b"],
+                 "valve_id": r["valve_id"]}
+                for r in pipe_rows
+            ]
+            lockout_rows = conn.execute(
+                "SELECT * FROM lockouts WHERE order_code = ? ORDER BY id", (code,)
+            ).fetchall()
+            lockouts = [
+                {
+                    "lockout_id": r["id"],
+                    "pipe_id": r["pipe_id"],
+                    "active": r["released_at"] is None,
+                    "tagged_at": r["created_at"],
+                    "tag_accept_seq": r["accept_seq"],
+                    "released_at": r["released_at"],
+                    "released_accept_seq": r["released_accept_seq"],
+                }
+                for r in lockout_rows
+            ]
+
         return {
             "code": order["code"],
             "applicant_id": order["applicant_id"],
@@ -134,6 +167,17 @@ class OrderMixin:
             "completed_at": order["completed_at"],
             "completed_accept_seq": order["completed_accept_seq"],
             "start_snapshot": snapshot,
+            "repair_pipes": repair_pipes,
+            "lockouts": lockouts,
+            "lockout": {
+                "required": bool(repair_pipes),
+                "active_count": sum(1 for lock in lockouts if lock["active"]),
+                "all_tagged": bool(repair_pipes) and all(
+                    any(lock["pipe_id"] == rp["pipe_id"] and lock["active"]
+                        for lock in lockouts)
+                    for rp in repair_pipes
+                ),
+            },
             "scope": {
                 "rects": [rect_dict(r) for r in scope],
                 "union_rects": [rect_dict(r) for r in report.scope_union_rects],
@@ -206,9 +250,14 @@ class OrderMixin:
                 "order": detail,
             }
 
+        # Optional water-outage repair scope: valveless pipe ids that must be
+        # isolated for the repair.  Orders without pipe_ids keep the old rules.
+        repair_pipe_ids = self._validate_repair_pipes(conn, payload.get("pipe_ids"))
+
         event_seq = self._insert_event(
             conn, "order.create", actor["actor_id"], request_no, code,
-            {"rectangle_count": len(rects), "union_area_mm2": geom.union_area(rects)},
+            {"rectangle_count": len(rects), "union_area_mm2": geom.union_area(rects),
+             "repair_pipe_ids": repair_pipe_ids},
         )
         now = utc_now_iso()
         conn.execute(
@@ -227,12 +276,52 @@ class OrderMixin:
                 """,
                 (code, idx, *rect),
             )
+        for pid in repair_pipe_ids:
+            conn.execute(
+                "INSERT INTO order_pipes (order_code, pipe_id) VALUES (?, ?)",
+                (code, pid),
+            )
         detail = self._order_detail_conn(conn, code)
         return 201, {
             "request_no": request_no,
             "accept_seq": event_seq,
             "order": detail,
         }
+
+    def _validate_repair_pipes(self, conn, raw_pipe_ids) -> list[int]:
+        if raw_pipe_ids is None:
+            return []
+        if not isinstance(raw_pipe_ids, list) or not raw_pipe_ids:
+            raise ApiError(
+                400, "invalid_pipe_ids",
+                "pipe_ids 必须是非空数组（须停水检修的无阀管段编号），或省略",
+            )
+        if conn.execute("SELECT 1 FROM network_meta WHERE id = 1").fetchone() is None:
+            raise ApiError(
+                409, "network_not_registered",
+                "工单引用检修管段前，园方必须先登记固定管网",
+            )
+        ids: list[int] = []
+        for raw in raw_pipe_ids:
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ApiError(400, "invalid_pipe_id", "pipe_ids 元素必须是整数管段编号")
+            ids.append(raw)
+        if len(ids) != len(set(ids)):
+            raise ApiError(400, "duplicate_pipe_id", "同一工单内检修管段不得重复")
+        for pid in ids:
+            row = conn.execute(
+                "SELECT * FROM network_pipes WHERE pipe_id = ?", (pid,)
+            ).fetchone()
+            if row is None:
+                raise ApiError(400, "unknown_pipe_id", f"管段 #{pid} 不存在于已登记管网")
+            if row["valve_id"] is not None:
+                raise ApiError(
+                    400, "pipe_has_valve",
+                    f"管段 #{pid}（{row['node_a']} <-> {row['node_b']}）由阀门 "
+                    f"{row['valve_id']} 控制；只有无阀管段才能登记为停水检修管段",
+                    details={"pipe_id": pid, "valve_id": row["valve_id"]},
+                )
+        return sorted(ids)
 
     # ------------------------------------------------------------- consent
     def apply_sign_consent(self, conn, actor, request_no: str, code: str,
@@ -340,6 +429,21 @@ class OrderMixin:
                 details={"coverage": coverage},
             )
 
+        # Water-outage orders additionally require an active lockout tag for
+        # every registered repair pipe at the moment of start.
+        if detail["repair_pipes"] and not detail["lockout"]["all_tagged"]:
+            raise ApiError(
+                409, "lockout_not_tagged",
+                "须停水检修的工单开工时必须已经挂牌；以下检修管段尚无有效挂牌："
+                + ", ".join(
+                    str(rp["pipe_id"]) for rp in detail["repair_pipes"]
+                    if not any(lock["pipe_id"] == rp["pipe_id"] and lock["active"]
+                               for lock in detail["lockouts"])
+                ),
+                details={"lockout": detail["lockout"],
+                         "repair_pipes": detail["repair_pipes"]},
+            )
+
         current_seq = self._current_version_seq(conn)
         garden = self.garden_rect(conn)
         managers = self._current_partition(conn, current_seq)
@@ -416,9 +520,23 @@ class OrderMixin:
             "completed_accept_seq = ? WHERE code = ?",
             (utc_now_iso(), event_seq, code),
         )
+        # Completion is the sole event that releases this order's lockout
+        # constraints.  Two orders sharing a pipe keep independent rows, so
+        # releasing one order never touches the other order's tag.
+        released = conn.execute(
+            "UPDATE lockouts SET released_at = ?, released_accept_seq = ? "
+            "WHERE order_code = ? AND released_at IS NULL",
+            (utc_now_iso(), event_seq, code),
+        ).rowcount
+        if released:
+            self._insert_event(
+                conn, "lockout.release", actor["actor_id"], request_no, code,
+                {"released_lockouts": released},
+            )
         detail = self._order_detail_conn(conn, code)
         return 200, {
             "request_no": request_no,
             "accept_seq": event_seq,
+            "released_lockouts": released,
             "order": detail,
         }
